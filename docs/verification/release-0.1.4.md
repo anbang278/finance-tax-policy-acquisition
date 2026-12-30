@@ -46,3 +46,13 @@
 - SQLite v8 首次写入前备份，普通只读查询不迁移。回退必须在新目录恢复升级前备份，详见[运维指南](../guides/operations.md)。下载到外部的文件需由持有人跟踪，系统仅在主动查询时检查已登记意见。
 
 远端提交、各平台运行、更新检测及实际分发文件在发布后核对。详见 [GitHub Release](https://github.com/anbang278/finance-tax-policy-acquisition/releases/tag/v0.1.4) 中的 `release-verification.json` 与 `SHA256SUMS`。
+
+## 独立检出与跨平台复核
+
+首次候选提交 `5e4816d` 从 GitHub 重新克隆后，本机完整回归 771 项通过、1 项跳过，152.74 秒。以 0.1.3 创建隔离库，独立安装的 0.1.4 wheel 只读回放后库文件不变。首次写入前生成的相邻备份验证通过，旧程序拒写 v8。在新目录分别恢复 v7 和 v8，任务、资料及原件哈希一致，数据库完整性通过，外键错误为零。
+
+[首次候选运行](https://github.com/anbang278/finance-tax-policy-acquisition/actions/runs/52728359556) 中 Ubuntu 通过 770 项、跳过 2 项。[Windows 运行](https://github.com/anbang278/finance-tax-policy-acquisition/actions/runs/52728359556/job/163191287313) 有 1 项失败、766 项通过、5 项跳过。缺口预检的命令行测试为子进程仅传入两项业务变量，未保留 Windows 系统环境。子进程导入 `_overlapped` 时遇到 `WinError 10106`，尚未执行预检。相关约束见 [Python 3.13 子进程环境说明](https://docs.python.org/3.13/library/subprocess.html#subprocess.Popen)。该次失败保留在记录中，各平台是否通过以最终提交的实际运行结果为准。
+
+首次候选的 [macOS 作业](https://github.com/anbang278/finance-tax-policy-acquisition/actions/runs/52728359556/job/163191286874) 未分配到托管运行器，GitHub 记录了 arm64 容量限制并将任务取消。没有步骤执行，不计作通过。
+
+返修仅为这两次真实 CLI 调用显式传递所需系统、临时目录与用户目录变量，指定 `PYTHONUTF8=1`，继续禁用更新请求与代理继承。未变更业务实现、测试断言或跳过条件。独立环境探针在本机验证了必要变量存在、无关业务与 Python 路径变量未传入、成功与错误输入分别返回 0 和 2、目标数据目录未创建。Windows 原生结论由修复提交的 CI 单列。

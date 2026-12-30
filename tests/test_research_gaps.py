@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from contextlib import closing
@@ -952,7 +953,34 @@ def test_gaps_history_pending_legacy_schema_readonly_and_cli_exit_codes(tmp_path
 
     # 子进程实测 CLI 退出码 0 / 2
     absent = tmp_path / "cli-absent"
-    env = {"FTR_UPDATE_CHECK__ENABLED": "false", "FTR_NETWORK__PROXY_MODE": "direct"}
+    # 最小系统白名单：保留 Windows Winsock/路径/用户目录所需系统变量并固定 UTF-8，
+    # 不带入其他 FTR_*、凭据或 Python 污染变量。
+    env = {
+        key: value
+        for key in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "COMSPEC",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "HOME",
+        )
+        if (value := os.environ.get(key))
+    }
+    env.update(
+        {
+            "PYTHONUTF8": "1",
+            "FTR_UPDATE_CHECK__ENABLED": "false",
+            "FTR_NETWORK__PROXY_MODE": "direct",
+        }
+    )
     ok = subprocess.run(
         [
             sys.executable,
