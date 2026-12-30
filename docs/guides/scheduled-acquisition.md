@@ -85,4 +85,10 @@ SQLite schema v3 增量加入 scheduler_meta/scheduler_sources；首次明确写
 
 ## 本机工作台持久计划
 
+`scheduler preview` 同时读持久设置与 `scope.source_ids`。计划关闭时仍预览原范围。若预览与预期不符，先核对配置、数据目录和计划修订。`workbench background-stop` 校验本机实例身份并等候调度锁释放。等待超时先查状态，不删除锁、不按 PID 接管独立调度器。
+
 网页管理保存后，同一数据库持久计划优先于 YAML，CLI 与后台状态统一显示配置来源。管理后台与独立 scheduler 共用进程锁，拒绝隐式接管；不改变 systemd。详见 [本机管理](local-management.md)。
+
+## 低 token 运行与查询（2026-11-11）
+
+配置 collection.progress_mode=summary 或对 scheduler run 传入 --progress-mode summary 可使用事件进度。查询使用 scheduler status --view summary，单源诊断加 --source ID；完整历史按摘要中的任务入口读取。日常采集由既有后台续跑，按需查询结果，操作与基准见 [低 token 采集指南](low-token-acquisition.md)。

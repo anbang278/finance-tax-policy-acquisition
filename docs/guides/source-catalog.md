@@ -36,7 +36,7 @@ HTML保留表格结构，文本PDF继续提取。Office、WPS、ZIP、OFD等保�
 
 新计划使用`{schema_version:"2",settings:{...},scope:{source_ids:[...]}}`。业务来源范围不进入SchedulerSettings。旧扁平计划兼容原两个来源；旧计划编辑保留既有范围。窗口和管理队列冻结计划版本及来源快照。移出的来源停止后续调度，历史和检查点保留；重新加入后沿用原状态。持久游标支持三个及以上来源公平轮转。
 
-SQLite v7只在显式写入路径迁移，迁移前生成相邻备份。Web只读查询不触发迁移。v7为managed_plan增加scope_json，旧值默认两个原来源；任务快照保存在request_json。恢复使用现有backup verify/restore命令，恢复目标应为新目录。旧任务正文和复核结果不覆写。
+SQLite 当前为 v8，只在显式写入路径迁移，迁移前生成相邻备份。Web只读查询不触发迁移。v7为managed_plan增加scope_json，旧值默认两个原来源；任务快照保存在request_json。恢复使用现有backup verify/restore命令，恢复目标应为新目录。旧任务正文和复核结果不覆写。
 
 setup接受单个或逗号分隔的登记ID，如`scripts/setup.sh mof,tax_shanghai_policy`，根据所选来源是否需要浏览器准备环境。`all`保留原兼容含义（原两个来源及工作台），不会授权或启动所有新增来源。
 

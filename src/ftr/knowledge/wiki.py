@@ -42,11 +42,22 @@ class Wiki:
         if v["object_id"] != id:
             raise KnowledgeError("OBJECT_MISMATCH", "导出版本不属于对象")
         if preview:
-            self.knowledge.validate_content(o["kind"], v["content"], preview=True)
+            self.knowledge.check_preview(o["kind"], v)
+            notice = "候选预览 · 等待使用者审核发布"
+        elif vid == o["current_version"] and self.knowledge.formally_available(o):
+            notice = "版本导出 · 当前正式版本"
+        elif version is None:
+            raise KnowledgeError("FORMAL_UNAVAILABLE", "正式版本已撤审或依赖受限，请先核查")
+        elif self.knowledge.db.execute(
+            "SELECT 1 FROM kw_publications WHERE object_id=? AND version_id=? LIMIT 1", (id, vid)
+        ).fetchone():
+            notice = "历史快照 · 仅供回查，请核对当前正式版本及审核状态"
+        else:
+            raise KnowledgeError("NOT_PUBLISHED", "该候选从未发布，请使用候选预览")
         lines = [
             f"# {v['title']}",
             "",
-            "候选预览 · 等待使用者审核发布" if preview else "版本导出",
+            notice,
             f"专题：{o['topic_id']} · 对象：{id} · 版本：{vid}",
             f"知识核验：{self.knowledge.approved(vid)} · 依赖：{self.knowledge.dependency(vid)}",
             f"版本建立：{v['created_at']}",

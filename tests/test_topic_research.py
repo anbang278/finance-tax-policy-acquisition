@@ -383,7 +383,7 @@ def test_v5_accepted_result_replays_after_migration(kb):
     migrated = Repository(k.root)
     try:
         assert Knowledge(migrated).submit(submission) == old_result
-        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert migrated.db.execute("SELECT COUNT(*) FROM kw_versions").fetchone()[0] == count
         changed = {**submission, "findings": ["不同内容"]}
         with pytest.raises(ValueError, match="同一提交键"):

@@ -14,6 +14,7 @@ browser:
   executable_path: null  # 自动验证：已有 Chromium → Edge → Chrome；setup 按需下载
   timeout_seconds: 30
 collection:
+  progress_mode: periodic  # periodic / summary；低 token 运行可显式选择 summary
   consecutive_failure_limit: 3  # 同来源连续详情瞬态失败耗尽后停止
   progress_interval_seconds: 30  # stderr 进度，stdout 保留最终 JSON
   max_pages: 1000  # 每来源、每次运行；新任务冻结，续跑保持任务原值

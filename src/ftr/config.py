@@ -82,6 +82,7 @@ class BrowserSettings(SettingsModel):
 
 
 class CollectionSettings(SettingsModel):
+    progress_mode: Literal["periodic", "summary"] = "periodic"
     consecutive_failure_limit: int = Field(default=3, ge=1, le=10, strict=True)
     progress_interval_seconds: float = Field(default=30, gt=0, allow_inf_nan=False, strict=True)
     max_pages: int = Field(default=1000, ge=1, le=1000, strict=True)

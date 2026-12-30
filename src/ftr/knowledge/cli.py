@@ -42,7 +42,14 @@ def add_parsers(commands):
         for action in actions:
             p = subs.add_parser(action)
             if action in ("import", "create", "submit", "resolve"):
-                p.add_argument("--file", type=Path, required=True)
+                p.add_argument(
+                    "--file",
+                    type=Path,
+                    required=True,
+                    help="resolve 支持 create_job/no_impact/first_published/revision_published"
+                    if entity == "impact" and action == "resolve"
+                    else None,
+                )
             if action in ("show", "export", "start", "retry", "cancel", "refresh"):
                 p.add_argument("--id", required=True)
             if action == "export":
@@ -52,7 +59,7 @@ def add_parsers(commands):
             if action == "run-api":
                 p.add_argument("--id")
     s = k.add_parser("search")
-    s.add_argument("--query", required=True)
+    s.add_argument("--query", default="")
     s.add_argument("--kind", choices=["all", "material", "item", "page"], default="all")
     s.add_argument("--include-limited", action="store_true")
     s.add_argument("--as-of")

@@ -216,7 +216,7 @@ def test_readonly_old_database_does_not_migrate(tmp_path):
         assert Knowledge(repo).listing("domains") == [] or Knowledge(repo).listing("domains")
     assert (tmp_path / "database.sqlite3").read_bytes() == before
     with closing(Repository(tmp_path)) as repo:
-        assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def test_api_success_and_no_write_lock_during_call(kb):

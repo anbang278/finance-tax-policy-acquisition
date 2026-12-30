@@ -77,3 +77,15 @@ schema v6新增政策身份候选映射。定向清单在创建任务时冻结�
 日常计划是 `SchedulePlan{schema_version:"2",settings,scope:{source_ids}}`；scope不进入RuntimeSettings。管理队列冻结来源快照、窗口与计划修订，旧裸命令/扁平设置兼容。来源移出后停止自动执行但保留状态；持久 last_source 游标循环支持多个来源。目录导入只授权本轮选源，日常计划不变，实际获取仍须本人预览确认。
 
 SQLite v7 增量为 managed_plan 增加 scope_json，旧计划固定保留原两来源；任务快照在原 request_json 中保存。首次明确写入先备份、再事务迁移；只读 Web 和普通查询不升级库。安装按所选来源准备浏览器能力，旧 all 保持两来源及工作台含义。来源范围扩展不开放公共 Repair 修改、真实定时启用或绕过语义复核。使用和证据入口见[来源目录指南](docs/guides/source-catalog.md)及[逐来源验证目录](docs/verification/source-expansion/)。
+
+## 采集摘要增量（2026-11-11）
+
+summary.py 为 CLI 提供确定性投影，任务列表摘要直接读取元信息；完整报告仍供现有 Web 消费。采集和 scheduler 的事件进度由 collection.progress_mode 控制，调度日志采用字段白名单去重。运行与研发入口通过 RUNTIME.md 和 AGENTS.md 区分，持久计划、冻结请求与数据库 v7 沿原机制执行。
+
+## 证据追溯与人工采纳（0.1.4）
+
+采集、研究和知识加工共用一套本地 Python/SQLite 实现。任务锁定来源和日期口径，列表完整性由解析结果与已保存的分页证据交叉核验。`task_document_bindings` 将任务绑定到当时实际使用的资料版本，保留后续恢复记录。`material_diff.py` 把业务字段与采集观察分开，采集去重和知识等价判断共用这一划分。
+
+`research.py` 在原件、锚点和输入摘要校验后调用 `research_checks.py`。`knowledge/relations.py` 为知识、章节和直接报告提供共用的变更范围判断。显式采纳与处置由 `research_register.py` 管理。`attachment_notes.py` 独立保存单项人工摘录，无法提升原资料的资格。
+
+SQLite v8 只在写路径内迁移。CLI 写前取得资料目录锁；Web 的管理命令仍由受限队列执行，不能从浏览器直接写业务库。补录、登记和处置没有远程写入口。原始研究输入和复核记录保留在使用者资料目录，GitHub 分发只包含代码、说明与示例。

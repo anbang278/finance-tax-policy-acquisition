@@ -93,6 +93,26 @@ FTR_WEB_BROWSER=1 uv run --extra dev --extra web pytest -q tests/test_source_int
 
 浏览器用例分别固定 1440px 与 390px，按语义来源和筛选结果定位，不写固定目录总数；核对冻结预览与下载请求、导入本轮选源不改变日常计划、无横向溢出、无实际采集命令。临时服务退出后清理自身会话，不复用用户现有端口或资料目录。
 
-完整工程回归继续执行本页既有命令；schema 预期为 v7，构建/独立 wheel 须包含受控来源、待接入目录与公共适配器资源。上述工程结果不证明 36 局全部栏目通过或真实历史覆盖，真实链路状态及证据见[来源扩展验证目录](../docs/verification/source-expansion/)。
+完整工程回归继续执行本页既有命令。来源扩展时的 schema 为 v7，当前写库预期为 v8，构建/独立 wheel 须包含受控来源、待接入目录与公共适配器资源。上述工程结果不证明 36 局全部栏目通过或真实历史覆盖，真实链路状态及证据见[来源扩展验证目录](../docs/verification/source-expansion/)。
 
 最终浏览器回归另覆盖WS零上游握手及关闭不挂、DOM缺省翻页参数、限速与主动等待预算分离、取消未返回响应、缺原始响应禁止复核，以及信息性采集说明不阻断无硬缺口资料的人工复核。真实资料只读资格检查不等于提交复核结论。
+
+## 低 token 采集回归（2026-11-11）
+
+test_collection_summary.py 验证新摘要接口、旧库只读、写锁查询、预算预览、缺失与故障计数、未知日期/待复核、事件进度及心跳。benchmark_collection_views.py 使用临时库模拟多时点与重启，历史目录通过 mode=ro 读取。默认 full、周期进度及既有完整 Chromium 回归继续验证。
+
+## 0.1.4　资料回放与意见追踪
+
+运行前文的完整 Chromium 回归。局部定位可选下列入口。
+
+```sh
+uv run --frozen --extra dev --extra web pytest -q tests/test_listing_integrity.py tests/test_version_binding.py tests/test_targeted_evidence.py tests/test_collection_summary.py
+uv run --frozen --extra dev --extra web pytest -q tests/test_research_gaps.py tests/test_research_integrity.py tests/test_research_register.py tests/test_relation_impacts.py tests/test_research_lifecycle.py tests/test_attachment_notes.py tests/test_pilot_metrics.py
+FTR_WEB_BROWSER=1 uv run --frozen --extra dev --extra web pytest -q tests/test_wiki_integrity.py tests/test_workflow_closure.py tests/test_worker_restart.py tests/test_schedule_preview_scope.py
+FTR_WEB_BROWSER=1 uv run --frozen --extra dev --extra web pytest -q tests/test_acquisition_integration.py tests/test_adoption_integration.py tests/test_wiki_integration.py
+uv run --frozen --extra dev --extra web python scripts/benchmark_collection_views.py
+```
+
+覆盖边界见[追踪矩阵](../docs/development/traceability.md)。确认旧库只读不迁移，首次写入升级前留有备份，恢复后可追溯。缺失版本、未知日期、损坏原件和未决关系必须显示限制。批审、下载和首次启用同时断言实际目标及最终状态。停止重启用例只等待本人刚停止的实例，不接管其他调度器。
+
+分发验收需要独立目录的 wheel 安装、内置版本身份、schema v8、研究命令和静态资源。源码包须包含公开样例，测试不得依赖外部工作目录或本机资料。旧版解释器不能写入 v8。

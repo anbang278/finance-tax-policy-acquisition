@@ -48,22 +48,52 @@ def install(app, root, authorize):
             objects = k.listing("objects")
             for obj in objects:
                 candidate = k.db.execute(
-                    "SELECT id FROM kw_versions WHERE object_id=? ORDER BY rowid DESC LIMIT 1",
+                    "SELECT id,title,origin,content_digest,created_at FROM kw_versions WHERE object_id=? ORDER BY rowid DESC LIMIT 1",
                     (obj["id"],),
                 ).fetchone()
-                obj["candidate_version"] = candidate[0] if candidate else None
+                current = (
+                    k.db.execute(
+                        "SELECT id,title,origin,content_digest,created_at FROM kw_versions WHERE id=?",
+                        (obj["current_version"],),
+                    ).fetchone()
+                    if obj["current_version"]
+                    else None
+                )
+                obj["candidate_version"] = candidate["id"] if candidate else None
+                obj["candidate_title"] = candidate["title"] if candidate else None
+                obj["candidate_origin"] = candidate["origin"] if candidate else None
+                obj["candidate_created_at"] = candidate["created_at"] if candidate else None
+                obj["candidate_review_state"] = (
+                    k.human_review_state(candidate["id"]) if candidate else None
+                )
+                obj["candidate_dependency_state"] = (
+                    k.dependency(candidate["id"]) if candidate else "unknown"
+                )
                 obj["candidate_usable"] = bool(
-                    candidate and obj["kind"] == "item" and k.preview_usable(candidate[0])
+                    candidate and obj["kind"] == "item" and k.preview_usable(candidate["id"])
+                )
+                obj["current_title"] = current["title"] if current else None
+                obj["current_review_state"] = (
+                    k.human_review_state(current["id"]) if current else None
                 )
                 obj["dependency_state"] = (
                     k.dependency(obj["current_version"]) if obj["current_version"] else "unknown"
                 )
+                obj["formally_available"] = k.formally_available(obj)
+                obj["candidate_differs_from_current"] = bool(
+                    candidate and (not current or candidate["id"] != current["id"])
+                )
+                obj["candidate_title_differs"] = bool(
+                    candidate and current and candidate["title"] != current["title"]
+                )
+                obj["candidate_content_differs"] = bool(
+                    candidate
+                    and current
+                    and candidate["content_digest"] != current["content_digest"]
+                )
             return {
                 "available": True,
-                **{
-                    name: k.listing(name)
-                    for name in ("domains", "topics", "objects", "jobs", "impacts")
-                },
+                **{name: k.listing(name) for name in ("domains", "topics", "jobs", "impacts")},
                 "objects": objects,
                 "domain_topics": [dict(x) for x in k.db.execute("SELECT * FROM kw_domain_topics")],
                 "index": dict(k.db.execute("SELECT key,value FROM kw_meta").fetchall()),
@@ -122,7 +152,14 @@ def install(app, root, authorize):
 
     @app.get("/api/knowledge/objects/{id}")
     def detail(id: str):
-        return query(lambda k: k.detail(id))
+        def read(k: Knowledge):
+            data = k.detail(id)
+            for ver in data["versions"]:
+                ver["review_state"] = k.human_review_state(ver["id"])
+                ver["dependency_state"] = k.dependency(ver["id"])
+            return data
+
+        return query(read)
 
     @app.get("/api/knowledge/jobs/{id}")
     def job(id: str):

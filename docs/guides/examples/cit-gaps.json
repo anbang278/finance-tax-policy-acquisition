@@ -1,0 +1,91 @@
+{
+  "question": "核验企业所得税优惠办理与预缴申报所需官方条文、附件目录及局部修改关系的资料覆盖缺口（仅做证据预检，不推断税务结论）",
+  "as_of": "2026-11-06",
+  "required_facts": [
+    "税款所属期与申报日期",
+    "纳税人企业所得税征收方式与主体资格",
+    "拟核查的具体优惠事项名称"
+  ],
+  "known_facts": {
+    "核查场景": "通用公开示例清单，不含真实纳税人信息"
+  },
+  "requirements": [
+    {
+      "requirement_id": "G5-01",
+      "document_number": "国家税务总局公告2018年第23号",
+      "title": "国家税务总局关于发布修订后的《企业所得税优惠政策事项办理办法》的公告",
+      "clauses": [
+        {
+          "clause": "正文第十条",
+          "target_part": "body",
+          "purpose": "独立核查正文第十条原件覆盖、可读性与复核状态"
+        },
+        {
+          "clause": "附件目录第66项",
+          "target_part": "attachment",
+          "attachment_label_hint": "目录",
+          "purpose": "独立核查附件目录第66项是否取得且文本可读；附件受限须保持阻断"
+        }
+      ],
+      "required_facts": [
+        "附件目录第66项对应核查事项背景"
+      ],
+      "subsequent_change_note": "须另核后续修订对正文第十条与附件目录第66项各自的影响范围。",
+      "official_urls": [
+        {
+          "source_id": "chinatax",
+          "url": "https://fgk.chinatax.gov.cn/zcfgk/c100012/c5194795/content.html",
+          "title": "国家税务总局关于发布修订后的《企业所得税优惠政策事项办理办法》的公告",
+          "document_number": "国家税务总局公告2018年第23号",
+          "topic_id": "cit-filing",
+          "reason": "对照 G5-01，核对正文第十条与附件目录。须区分后续修改涉及的范围。"
+        }
+      ]
+    },
+    {
+      "requirement_id": "G4-02",
+      "document_number": "国家税务总局公告2025年第17号",
+      "title": "国家税务总局关于优化企业所得税预缴纳税申报有关事项的公告",
+      "clauses": [
+        {
+          "clause": "正文第一条",
+          "target_part": "body",
+          "purpose": "核查正文第一条原件覆盖与可读性"
+        },
+        {
+          "clause": "正文第八条",
+          "target_part": "body",
+          "purpose": "核查正文第八条时间口径与衔接条款"
+        },
+        {
+          "clause": "所涉附件",
+          "target_part": "attachment",
+          "purpose": "核查所涉附件是否保存且文本可读"
+        }
+      ],
+      "required_facts": [
+        "预缴申报所属季度及申报时点"
+      ],
+      "subsequent_change_note": "须另核该公告之后是否发布新的预缴申报修订规定。",
+      "official_urls": [
+        {
+          "source_id": "chinatax",
+          "url": "https://fgk.chinatax.gov.cn/zcfgk/c100012/c5241820/content.html",
+          "title": "国家税务总局关于优化企业所得税预缴纳税申报有关事项的公告",
+          "document_number": "国家税务总局公告2025年第17号",
+          "topic_id": "cit-filing",
+          "reason": "对照 G4-02，核对正文第一、八条与所涉附件。测试条款级变化影响和时间口径。"
+        }
+      ]
+    }
+  ],
+  "relation_checks": [
+    {
+      "check_id": "G2-02",
+      "source_document_number": "国家税务总局公告2025年第17号",
+      "target_document_number": "国家税务总局公告2018年第23号",
+      "relation_type": "partial_amendment",
+      "scope": "核查两份文件之间的局部修改或条款交叉影响范围，分别确认正文条款与附件目录是否受局部修改波及；仅提示人工核查，不推断具体税务结果。"
+    }
+  ]
+}

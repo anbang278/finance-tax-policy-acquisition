@@ -602,3 +602,14 @@ def test_monitor_identity_read_failure_does_not_kill_worker(tmp_path, monkeypatc
     finally:
         monitor.stop()
     assert not monitor.thread.is_alive()
+
+
+@pytest.mark.parametrize("dirty", [True, False, None])
+def test_version_is_offline_and_reports_the_exact_build(monkeypatch, capsys, dirty):
+    expected = identity(dirty=dirty)
+    monkeypatch.setattr(uc, "local_identity", lambda: expected)
+    monkeypatch.setattr(uc, "check_for_updates", lambda *a, **kw: pytest.fail("unexpected check"))
+    with pytest.raises(SystemExit) as result:
+        parser().parse_args(["--version"])
+    assert result.value.code == 0
+    assert json.loads(capsys.readouterr().out) == expected

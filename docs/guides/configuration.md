@@ -1,7 +1,7 @@
 ---
 type: project_document
 status: active
-updated_at: 2026-10-02
+updated_at: 2026-12-30
 depends_on: [../../src/ftr/config.py, ../../ftr.example.yaml]
 terms: [RuntimeSettings, 配置优先级, 运行预算]
 confidence: implementation_verified_locally
@@ -10,6 +10,8 @@ confidence: implementation_verified_locally
 # 运行参数配置
 
 配置描述机器和运行参数，`TaskRequest` 描述某次业务任务；来源身份和允许主机仍由独立来源信任表管理。所有默认值定义在 `RuntimeSettings` 中，示例模板须与其保持一致。
+
+`review_mode`、`as_of` 和缺少的企业事实由单份研究草稿提供。`search --history`、`--view` 和 `research gaps --file` 是本次查询的输入。它们不会改变计划或来源范围。任务版本、附件原件和未决关系校验没有全局关闭开关。可从 `ftr schema` 读取研究请求及人工记录各自的字段定义。
 
 ## 加载与覆盖
 
@@ -55,6 +57,7 @@ YAML 的 `data_dir` 与 `browser.executable_path` 相对路径基于配置文件
 | `network.retry_attempts` | `FTR_NETWORK__RETRY_ATTEMPTS` | `3` | 整数 1–5；连接失败、超时、502/503/504 的最多尝试次数，含首次；Repair 限额优先 |
 | `network.retry_backoff_seconds` | `FTR_NETWORK__RETRY_BACKOFF_SECONDS` | `1` | 有限正数，至多 30；重试指数退避基数，额外抖动 0–0.25 秒 |
 | `collection.consecutive_failure_limit` | `FTR_COLLECTION__CONSECUTIVE_FAILURE_LIMIT` | `3` | 整数 1–10；同来源连续详情瞬态失败阈值，成功后归零 |
+| `collection.progress_mode` | `FTR_COLLECTION__PROGRESS_MODE` | `periodic` | `periodic` 周期进度或 `summary` 事件进度；collect/task resume/scheduler run 可用 `--progress-mode` 覆盖 |
 | `collection.progress_interval_seconds` | `FTR_COLLECTION__PROGRESS_INTERVAL_SECONDS` | `30` | 有限正数；stderr 定期进度间隔，显示最后检查点，不作为全量进度百分比 |
 | `web.startup_timeout_seconds` | `FTR_WEB__STARTUP_TIMEOUT_SECONDS` | `15` | 有限正数，至多 120；工作台启动总截止时间，区别于页面请求超时 |
 
@@ -157,4 +160,4 @@ web:
 
 每来源 `max_pages/max_documents`冻结进任务，续跑继续沿用；三个 `*_per_batch`参数与执行时长、字节、网络参数在每次执行采用当前运行配置，并写脱敏运行审计。多个来源同批执行时，总预算不会按来源数量相乘。达到任一适用预算就保留检查点并报告部分完成；手动采集仍等待用户要求继续，已授权定时范围内的续跑按原约定处理。
 
-SQLite 当前增量为 v7：明确写入前备份并事务新增 `managed_plan.scope_json`，旧计划默认原两来源；普通查询和工作台只读快照不迁移。旧程序回退须在新目录恢复升级前备份。setup可按单个/逗号分隔登记 ID 准备所需浏览器，`all`保留原两来源与工作台含义；本轮文档和配置示例不启用定时服务。
+SQLite 当前为 v8。v7 新增 `managed_plan.scope_json`，旧计划默认保留原两来源。v8 保存任务版本、人工采纳和附件补录。明确写入前先备份后事务迁移，普通查询和工作台只读快照不迁移。旧程序回退须在新目录恢复升级前备份。setup可按单个/逗号分隔登记 ID 准备所需浏览器，`all`保留原两来源与工作台含义；本轮文档和配置示例不启用定时服务。

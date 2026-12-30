@@ -10,6 +10,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from ftr.config import SourceConfig
 from ftr.models import DiscoveredRef
 from ftr.network import AccessBlocked, BrowserSessionClient, check_url
+from ftr.rules import ListingPageMeta, Rules, extract_listing_page
 
 LIST_PATH = "/getFileListByCodeId"
 
@@ -33,10 +34,10 @@ class ChinataxAdapter:
         self.code_id = ""
         self.page_size = 10
         self.timeout_ms = timeout_seconds * 1000
-        from ftr.rules import Rules
-
         self.rules = Rules(source_id="chinatax")
+        self.last_request_url: str | None = None
         self.last_response: tuple[bytes, str, str, int] | None = None
+        self.last_listing_meta: ListingPageMeta | None = None
 
     @staticmethod
     def normalize_link(url: str) -> str:
@@ -87,10 +88,17 @@ class ChinataxAdapter:
             self._bootstrap()
 
     def discover(self, page_number: int) -> tuple[list[DiscoveredRef], int | None, bytes, str]:
-        if page_number < 1:
-            raise ValueError("页码必须从 1 开始")
+        if (
+            isinstance(page_number, bool)
+            or not isinstance(page_number, int)
+            or not 1 <= page_number <= 10_000
+        ):
+            raise ValueError("页码必须从 1 开始且不超过 10000")
+        self.last_response = None
+        self.last_listing_meta = None
         self.ensure_session()
         assert self.list_url is not None and self.channel_id is not None
+        self.last_request_url = self.list_url
         raw, final_url, media_type = self.client.post_form(
             self.list_url,
             {
@@ -103,9 +111,8 @@ class ChinataxAdapter:
         if final_url != self.list_url:
             raise AccessBlocked("税务列表接口发生非预期跳转")
         self.last_response = (raw, final_url, media_type, page_number)
-        from ftr.rules import extract_listing
-
-        refs, next_page = extract_listing(
+        result = extract_listing_page(
             self.rules, raw, self.config.entry, page_number, self.page_size
         )
-        return refs, next_page, raw, media_type
+        self.last_listing_meta = result.meta
+        return result.refs, result.next_page, raw, media_type

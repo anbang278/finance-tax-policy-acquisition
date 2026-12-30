@@ -53,6 +53,12 @@ with tarfile.open(sdists[-1]) as source:
         return handle.read().decode("utf-8")
 
     expected_version = built_identity["version"]
+    assert {
+        "docs/guides/examples/cit-gaps.json",
+        "docs/guides/examples/review-pilot.csv",
+        "scripts/pilot_metrics.py",
+    } <= set(relative_members)
+    example = source_text("docs/guides/examples/cit-gaps.json")
     assert tomllib.loads(source_text("pyproject.toml"))["project"]["version"] == expected_version
     assert json.loads(source_text("plugin.json"))["version"] == expected_version
     assert json.loads(source_text(".codex-plugin/plugin.json"))["version"] == expected_version
@@ -88,14 +94,26 @@ with tempfile.TemporaryDirectory(prefix="ftr-wheel-") as temporary:
         FTR_NETWORK__PROXY_MODE="direct",
         FTR_UPDATE_CHECK__ENABLED="false",
     )
+    version = subprocess.check_output(
+        [str(python), "-m", "ftr.cli", "--version"], cwd=root, env=env, encoding="utf-8"
+    )
+    identity = json.loads(version)
+    for field in ("version", "commit", "dirty"):
+        assert identity[field] == built_identity[field]
+    (root / "gap.json").write_text(example, encoding="utf-8")
     for arguments in (
         ["update", "check"],
         ["config", "validate"],
         ["doctor"],
         ["schema"],
+        ["research", "gaps", "--file", "gap.json"],
+        ["search", "--query", "示例", "--history"],
         ["scheduler", "preview"],
         ["scheduler", "status"],
         ["scheduler", "run"],
+        ["sources", "--ids", "mof", "--view", "summary"],
+        ["scheduler", "preview", "--view", "summary"],
+        ["scheduler", "status", "--view", "summary"],
     ):
         result = subprocess.run(
             [str(python), "-m", "ftr.cli", *arguments],
@@ -138,7 +156,10 @@ except ValidationError:
 else:
     raise AssertionError("未知范围字段没有拒绝")
 task = repo.create_task(TaskRequest(source_ids=["mof"],date_from=date(2026,9,1),date_to=date(2026,9,30)))
-assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 7
+assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 8
+tables = {row[0] for row in repo.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+assert {"task_document_bindings", "attachment_notes", "attachment_note_reviews",
+        "research_registrations", "research_dispositions"} <= tables
 from ftr.knowledge.service import Knowledge
 from ftr.knowledge.models import ProcessingResult
 knowledge=Knowledge(repo)
@@ -173,6 +194,11 @@ from ftr.diagnostics import limitation_reasons
 assert limitation_reasons(["历史限制"])[0]["code"] == "other_historical"
 assert settings.network.retry_attempts == 3
 assert settings.collection.progress_interval_seconds == 30
+assert settings.collection.progress_mode == "periodic"
+assert files("ftr").joinpath("data/RUNTIME.md").is_file()
+summary = run(parser().parse_args(["task","report","--task",task,"--view","summary"]))
+assert "source_snapshot" not in summary.data["request"]
+assert summary.data["completion"]["coverage"] == "INCOMPLETE"
 assert settings.web.startup_timeout_seconds == 15
 assert (files("ftr") / "data" / "rule-fixtures.json").is_file()
 from ftr.rules import Rules, extract_listing

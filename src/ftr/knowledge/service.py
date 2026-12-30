@@ -14,6 +14,13 @@ from ftr.knowledge.models import (
     ProcessingResult,
     applicable_at,
 )
+from ftr.knowledge.relations import (
+    build_relation_context,
+    has_unresolved_relation_for_version,
+    record_relation_impacts_for_version,
+    sync_relation_impacts,
+)
+from ftr.material_diff import business_material, compare_materials
 from ftr.models import new_id, utc_now
 
 
@@ -56,22 +63,7 @@ def result_digests(result):
 
 
 def material(record):
-    return {
-        k: v
-        for k, v in record.model_dump(mode="json").items()
-        if k
-        in (
-            "title",
-            "document_number",
-            "issued_date",
-            "published_date",
-            "source_status_claim",
-            "body_text",
-            "attachments",
-            "document_type",
-            "limitations",
-        )
-    }
+    return business_material(record)
 
 
 class Knowledge:
@@ -110,6 +102,8 @@ class Knowledge:
                 if key.endswith("_json"):
                     raw = v.pop(key)
                     v[key[:-5]] = json.loads(raw) if raw is not None else None
+            if kind == "jobs":
+                self._attach_precheck_summary(v)
         return values
 
     @atomic
@@ -183,7 +177,7 @@ class Knowledge:
         j = self.row("kw_jobs", id)
         for key in ("package_json", "result_json", "error_json"):
             j[key[:-5]] = json.loads(j.pop(key)) if j[key] else None
-        return j
+        return self._attach_precheck_summary(j)
 
     def package(self, id):
         j = self.job(id)
@@ -276,7 +270,8 @@ class Knowledge:
             r.quality_state != "validated"
             or r.limitations
             or any(
-                a.download_state != "saved" or a.extraction_state != "text" for a in r.attachments
+                a.download_state != "saved" or a.extraction_state != "text" or not a.evidence_id
+                for a in r.attachments
             )
         ):
             return "blocked"
@@ -302,7 +297,7 @@ class Knowledge:
                 "SELECT 1 FROM kw_observations WHERE id=?",
                 ("equivalent:" + record_id + ":" + latest,),
             ).fetchone()
-            if not eq or material(fresh) != material(r):
+            if not eq or not compare_materials(r, fresh).equivalent:
                 return "needs_review"
             if fresh.quality_state in ("rejected", "quarantined"):
                 return "blocked"
@@ -316,16 +311,17 @@ class Knowledge:
                 return "blocked"
         return "checked"
 
-    def dependency(self, version_id, seen=None):
+    def dependency(self, version_id, seen=None, *, _rel_ctx=None):
         seen = set() if seen is None else set(seen)
         if version_id in seen:
             return "blocked"
         seen.add(version_id)
+        rel_ctx = build_relation_context(self.repo) if _rel_ctx is None else _rel_ctx
         states = []
         if self.db.execute(
             "SELECT 1 FROM kw_impacts WHERE version_id=? AND reason='legal_relation_candidate' AND state IN ('pending','claimed')",
             (version_id,),
-        ).fetchone():
+        ).fetchone() or has_unresolved_relation_for_version(self.repo, version_id, context=rel_ctx):
             states.append("needs_review")
         for d in self.db.execute("SELECT * FROM kw_dependencies WHERE version_id=?", (version_id,)):
             if d["kind"] == "record":
@@ -333,7 +329,7 @@ class Knowledge:
             else:
                 if not self.approved(d["target_id"]):
                     states.append("blocked")
-                states.append(self.dependency(d["target_id"], seen))
+                states.append(self.dependency(d["target_id"], seen, _rel_ctx=rel_ctx))
                 child = self.version(d["target_id"])
                 o = self.object(child["object_id"])
                 if o["current_version"] != d["target_id"]:
@@ -358,24 +354,38 @@ class Knowledge:
         ]
         return fingerprint({"dependencies": deps, "state": self.dependency(version_id)})
 
-    def approved(self, version_id):
+    def human_review_state(self, version_id: str | None) -> str | None:
+        if not version_id:
+            return None
         row = self.db.execute(
             "SELECT decision FROM kw_reviews WHERE version_id=? AND actor='human' ORDER BY rowid DESC LIMIT 1",
             (version_id,),
         ).fetchone()
-        return bool(row and row[0] == "approved")
+        return row[0] if row else "draft"
+
+    def approved(self, version_id):
+        return self.human_review_state(version_id) == "approved"
+
+    def formally_available(self, obj: str | dict) -> bool:
+        o = self.object(obj) if isinstance(obj, str) else obj
+        current = o.get("current_version")
+        return bool(current and self.approved(current) and self.dependency(current) == "checked")
 
     def preview_usable(self, version_id):
         version = self.version(version_id)
         if self.object(version["object_id"])["kind"] != "item":
             return False
-        review = self.db.execute(
-            "SELECT decision FROM kw_reviews WHERE version_id=? AND actor='human' ORDER BY rowid DESC LIMIT 1",
-            (version_id,),
-        ).fetchone()
-        return (not review or review[0] not in ("rejected", "withdrawn")) and self.dependency(
-            version_id
-        ) == "checked"
+        return self.human_review_state(version_id) not in ("rejected", "withdrawn") and (
+            self.dependency(version_id) == "checked"
+        )
+
+    def check_preview(self, kind: str, version: dict) -> None:
+        vid = version["id"]
+        if self.human_review_state(vid) in ("rejected", "withdrawn"):
+            raise KnowledgeError("PREVIEW_UNAVAILABLE", "该版本已退回或撤审，不能作为候选预览导出")
+        if kind == "item" and self.dependency(vid) != "checked":
+            raise KnowledgeError("DEPENDENCY_INVALID", "候选知识的依据受限，不能作为候选预览导出")
+        self.validate_content(kind, version["content"], preview=True)
 
     def detail(self, id):
         o = self.object(id)
@@ -385,31 +395,20 @@ class Knowledge:
                 "SELECT id FROM kw_versions WHERE object_id=? ORDER BY rowid DESC", (id,)
             )
         ]
-        selected = o["current_version"] or o["draft_head"] or (vs[0]["id"] if vs else None)
-        latest_review = (
-            self.db.execute(
-                "SELECT decision FROM kw_reviews WHERE version_id=? AND actor='human' ORDER BY rowid DESC LIMIT 1",
-                (selected,),
-            ).fetchone()
-            if selected
-            else None
-        )
+        # The most recent proposal may have arrived after the last human edit.
+        selected = o["current_version"] or (vs[0]["id"] if vs else None)
         preview_available = False
         if selected:
             try:
-                self.validate_content(o["kind"], self.version(selected)["content"], preview=True)
+                self.check_preview(o["kind"], self.version(selected))
                 preview_available = True
             except (ValueError, KeyError):
                 pass
         return {
             **o,
             "versions": vs,
-            "review_state": latest_review[0] if latest_review else "draft",
-            "formally_available": bool(
-                o["current_version"]
-                and self.approved(o["current_version"])
-                and self.dependency(o["current_version"]) == "checked"
-            ),
+            "review_state": self.human_review_state(selected) or "draft",
+            "formally_available": self.formally_available(o),
             "dependency_state": self.dependency(selected) if selected else "unknown",
             "preview_available": preview_available,
             "reviews": [
@@ -417,6 +416,87 @@ class Knowledge:
             ],
             "publications": [p for p in self.listing("publications") if p["object_id"] == id],
         }
+
+    @staticmethod
+    def _item_match_reasons(content, *, region=None, subject=None, as_of=None):
+        reasons = []
+        if region:
+            if region not in content.get("regions", []):
+                return None
+            reasons.append(f"地区 {region}")
+        if subject:
+            if subject not in content.get("subjects", []):
+                return None
+            reasons.append(f"主体 {subject}")
+        if as_of:
+            if not applicable_at(content, as_of):
+                return None
+            end_label = (
+                content["valid_to"]
+                if content.get("valid_to")
+                else "未规定终止"
+                if content.get("valid_to_kind") == "open_ended"
+                else "待核实"
+            )
+            reasons.append(f"适用时点 {as_of}（{content['valid_from']} 至 {end_label}）")
+        return reasons
+
+    def _match_page_sections(self, version, query, *, region=None, subject=None, as_of=None):
+        c = version["content"]
+        needle = query.casefold()
+        page_header = "\n".join(
+            [
+                version["title"],
+                c.get("overview", ""),
+                c.get("coverage", ""),
+                *c.get("limitations", []),
+            ]
+        ).casefold()
+        header_hits = not needle or needle in page_header
+        deps_by_section = {}
+        for row in self.db.execute(
+            "SELECT section_id, target_id FROM kw_dependencies WHERE version_id=? AND kind='knowledge'",
+            (version["id"],),
+        ):
+            deps_by_section.setdefault(row[0], set()).add(row[1])
+        matched = []
+        for sec in c.get("sections", []):
+            sec_deps = deps_by_section.get(sec["section_id"], set())
+            sec_text = (sec.get("title", "") + "\n" + sec.get("text", "")).casefold()
+            sec_hits = header_hits or needle in sec_text
+            matched_vids = []
+            sec_reasons = []
+            seen_vids = set()
+            for vid in sec.get("knowledge_versions", []):
+                if vid in seen_vids or vid not in sec_deps:
+                    continue
+                seen_vids.add(vid)
+                kv = self.version(vid)
+                if self.object(kv["object_id"])["kind"] != "item":
+                    continue
+                kc = kv["content"]
+                item_reasons = self._item_match_reasons(
+                    kc, region=region, subject=subject, as_of=as_of
+                )
+                if item_reasons is None:
+                    continue
+                if not sec_hits and needle not in (kv["title"] + "\n" + encoded(kc)).casefold():
+                    continue
+                matched_vids.append(vid)
+                verb = "同时满足" if len(item_reasons) > 1 else "满足"
+                sec_reasons.append(
+                    f"引用知识「{kv['title']}」（{vid[:8]}）{verb}：" + "、".join(item_reasons)
+                )
+            if matched_vids:
+                matched.append(
+                    {
+                        "section_id": sec["section_id"],
+                        "title": sec["title"],
+                        "knowledge_versions": matched_vids,
+                        "reasons": sec_reasons,
+                    }
+                )
+        return matched
 
     def search(
         self,
@@ -442,6 +522,7 @@ class Knowledge:
             return {"items": [], "mode": "unavailable", "limitations": ["请先显式升级并建立索引"]}
         meta = self.db.execute("SELECT value FROM kw_meta WHERE key='index'").fetchone()
         mode = json.loads(meta[0])["mode"] if meta else "substring"
+        scoped = any((region, subject, as_of))
         # Query current structured objects as well so newly published content is visible immediately.
         candidates = []
         for r in self.repo.search(query, include_limited=True):
@@ -450,7 +531,9 @@ class Knowledge:
             if not o["current_version"]:
                 continue
             v = self.version(o["current_version"])
-            if query.casefold() in (v["title"] + encoded(v["content"])).casefold():
+            if query.casefold() in (v["title"] + encoded(v["content"])).casefold() or (
+                scoped and o["kind"] == "page"
+            ):
                 candidates.append((o["kind"], o["id"], v["title"]))
         if len(query) >= 3 and mode.startswith("trigram"):
             try:
@@ -465,13 +548,14 @@ class Knowledge:
             except sqlite3.OperationalError:
                 mode = "substring"
         items = []
+        rel_ctx = build_relation_context(self.repo)
         for typ, id, title in candidates:
             if kind not in ("all", typ):
                 continue
             state = (
                 self.source_state(id)
                 if typ == "material"
-                else self.dependency(self.object(id)["current_version"])
+                else self.dependency(self.object(id)["current_version"], _rel_ctx=rel_ctx)
             )
             if typ != "material" and not self.approved(self.object(id)["current_version"]):
                 state = "blocked"
@@ -493,31 +577,43 @@ class Knowledge:
                 ):
                     continue
                 entry.update(version_id=v["id"], content=c)
-                if region and region not in c.get("regions", []):
-                    continue
-                if subject and subject not in c.get("subjects", []):
-                    continue
-                if as_of:
-                    date.fromisoformat(as_of)
-                    if typ == "page":
-                        contents = [
-                            self.version(vid)["content"]
-                            for sec in c["sections"]
-                            for vid in sec["knowledge_versions"]
-                        ]
-                        if not all(applicable_at(x, as_of) for x in contents):
+                if typ == "page":
+                    if scoped:
+                        matched_sections = self._match_page_sections(
+                            v, query, region=region, subject=subject, as_of=as_of
+                        )
+                        if not matched_sections:
                             continue
-                    if typ == "item" and not applicable_at(c, as_of):
+                        entry["matched_sections"] = matched_sections
+                        entry["match_reasons"] = [
+                            f"章节「{sec['title']}」：{reason}"
+                            for sec in matched_sections
+                            for reason in sec["reasons"]
+                        ]
+                    else:
+                        entry["matched_sections"] = []
+                        entry["match_reasons"] = []
+                elif scoped:
+                    item_reasons = self._item_match_reasons(
+                        c, region=region, subject=subject, as_of=as_of
+                    )
+                    if item_reasons is None:
                         continue
+                    entry["match_reasons"] = item_reasons
             elif any((domain, topic, region, subject, as_of)):
                 continue
             items.append(entry)
+        limitations = []
+        if as_of:
+            limitations.append("日期筛选仅使用已人工核验的适用区间；未知日期不算匹配")
+        if region or subject:
+            limitations.append(
+                "地区与主体筛选仅按已引用知识的明确标签匹配；正文提及但未关联知识的不计入匹配"
+            )
         return {
             "items": items,
             "mode": mode,
-            "limitations": ["日期筛选仅使用已人工核验的适用区间；未知日期不算匹配"]
-            if as_of
-            else [],
+            "limitations": limitations,
         }
 
     @atomic
@@ -801,43 +897,7 @@ class Knowledge:
         return version
 
     def record_relation_impacts(self, candidate_version, content):
-        for relation in content.get("legal_relations", []):
-            target = self.repo.get_document(relation["target_record_id"])
-            related = self.db.execute(
-                "SELECT DISTINCT d.version_id FROM kw_dependencies d JOIN kw_objects o ON o.current_version=d.version_id "
-                "WHERE d.kind='record' AND d.target_id IN "
-                "(SELECT id FROM documents WHERE source_id=? AND canonical_url=?)",
-                (target.source_id, target.canonical_url),
-            ).fetchall()
-            pending = [row[0] for row in related if row[0] != candidate_version]
-            seen = set()
-            while pending:
-                affected = pending.pop()
-                if affected in seen or affected == candidate_version:
-                    continue
-                seen.add(affected)
-                data = {
-                    "candidate_version": candidate_version,
-                    "relation": relation,
-                    "requires_human_resolution": True,
-                }
-                self.db.execute(
-                    "INSERT OR IGNORE INTO kw_impacts(id,source_id,version_id,reason,state,data_json,created_at) VALUES(?,?,?,'legal_relation_candidate','pending',?,?)",
-                    (
-                        fingerprint([candidate_version, affected, relation]),
-                        relation["citations"][0]["record_id"],
-                        affected,
-                        encoded(data),
-                        now(),
-                    ),
-                )
-                pending.extend(
-                    row[0]
-                    for row in self.db.execute(
-                        "SELECT version_id FROM kw_dependencies WHERE kind='knowledge' AND target_id=?",
-                        (affected,),
-                    )
-                )
+        record_relation_impacts_for_version(self, candidate_version, content)
 
     def submit(self, value):
         r = ProcessingResult.model_validate(value)
@@ -885,6 +945,119 @@ class Knowledge:
             self.db.commit()
             raise
 
+    @staticmethod
+    def _precheck_statements(target):
+        content = target.get("content") or {}
+        if "sections" in content:
+            raw = [sec.get("text", "") for sec in content.get("sections", [])]
+        else:
+            raw = [content.get("statement", "")]
+        return list(dict.fromkeys(text for text in raw if text))
+
+    @classmethod
+    def _precheck_summary(cls, target, findings, checks):
+        statements = cls._precheck_statements(target)
+        statement_set = set(statements)
+        total_statements = len(statements)
+        norm_checks = [
+            c.model_dump(mode="json") if hasattr(c, "model_dump") else dict(c)
+            for c in (checks or [])
+        ]
+        checked_count = len(norm_checks)
+        dims_by_stmt = {}
+        counts = {"supported": 0, "contradicted": 0, "insufficient": 0}
+        for item in norm_checks:
+            status_val = item.get("status")
+            if status_val in counts:
+                counts[status_val] += 1
+            stmt = item.get("statement")
+            dim = item.get("dimension")
+            if stmt in statement_set and dim:
+                dims_by_stmt.setdefault(stmt, set()).add(dim)
+        covered_statements = len(dims_by_stmt)
+        all_dims = {"support", "conditions", "temporal", "authority"}
+        fully_covered_statements = sum(
+            1 for stmt in statements if dims_by_stmt.get(stmt) == all_dims
+        )
+        findings_list = list(findings or [])
+        if checked_count == 0:
+            status = "uncovered"
+            supported = False
+            summary = (
+                f"空预审：检查覆盖 0/{total_statements} 条陈述（0 项逐项检查），"
+                "未验证支持，不能视为支持"
+            )
+        elif counts["contradicted"] > 0:
+            status = "contradicted"
+            supported = False
+            summary = (
+                f"预审发现冲突：检查覆盖 {covered_statements}/{total_statements} 条陈述"
+                f"（四维完整 {fully_covered_statements}/{total_statements}，共 {checked_count} 项检查："
+                f"支持 {counts['supported']}、冲突 {counts['contradicted']}、不足 {counts['insufficient']}），"
+                "不能视为支持"
+            )
+        elif counts["insufficient"] > 0:
+            status = "insufficient"
+            supported = False
+            summary = (
+                f"预审证据不足：检查覆盖 {covered_statements}/{total_statements} 条陈述"
+                f"（四维完整 {fully_covered_statements}/{total_statements}，共 {checked_count} 项检查："
+                f"支持 {counts['supported']}、冲突 {counts['contradicted']}、不足 {counts['insufficient']}），"
+                "不能视为支持"
+            )
+        elif total_statements == 0 or fully_covered_statements < total_statements:
+            status = "partial"
+            supported = False
+            summary = (
+                f"预审覆盖不全：检查覆盖 {covered_statements}/{total_statements} 条陈述"
+                f"（四维完整 {fully_covered_statements}/{total_statements}，共 {checked_count} 项检查），"
+                "未完成全部四维核查，不能视为支持"
+            )
+        elif findings_list:
+            status = "needs_review"
+            supported = False
+            summary = (
+                f"预审存在待核对问题：检查覆盖 {covered_statements}/{total_statements} 条陈述"
+                f"（四维完整 {fully_covered_statements}/{total_statements}，共 {checked_count} 项检查），"
+                f"仍有 {len(findings_list)} 项问题待人工核对"
+            )
+        else:
+            status = "supported"
+            supported = True
+            summary = (
+                f"AI 预审四维覆盖支持：检查覆盖 {covered_statements}/{total_statements} 条陈述"
+                f"（四维完整 {fully_covered_statements}/{total_statements}，共 {checked_count} 项检查），"
+                "仍需人工核对"
+            )
+        return {
+            "status": status,
+            "supported": supported,
+            "checked_count": checked_count,
+            "covered_statements": covered_statements,
+            "fully_covered_statements": fully_covered_statements,
+            "total_statements": total_statements,
+            "counts": counts,
+            "summary": summary,
+        }
+
+    def _attach_precheck_summary(self, job):
+        if (
+            job.get("job_type") == "precheck"
+            and isinstance(job.get("result"), dict)
+            and "precheck" not in job["result"]
+            and isinstance(job.get("package"), dict)
+            and job["package"].get("target_version")
+        ):
+            job["result"] = {
+                **job["result"],
+                "precheck": self._precheck_summary(
+                    job["package"]["target_version"],
+                    job["result"].get("findings", []),
+                    job["result"].get("checks", []),
+                ),
+            }
+        return job
+
     @atomic
     def _accept(self, r, j, dig):
         if r.attempt_id != j["attempt_id"] or r.input_digest != j["input_digest"]:
@@ -899,12 +1072,12 @@ class Knowledge:
         p = j["package"]
         allowed = {s["segment_id"] for s in p["segments"]}
         versions = []
+        precheck_summary = None
         if j["job_type"] == "precheck":
             if r.outputs:
                 raise KnowledgeError("INVALID_RESULT", "预审仅回传问题，不修改候选")
             target = p["target_version"]
-            statements = [target["content"].get("statement", "")]
-            statements.extend(s["text"] for s in target["content"].get("sections", []))
+            statements = self._precheck_statements(target)
             for check in r.checks:
                 if check.statement not in statements:
                     raise KnowledgeError("INVALID_RESULT", "预审陈述不属于冻结候选")
@@ -912,19 +1085,25 @@ class Knowledge:
                     raise KnowledgeError("INVALID_RESULT", "支持或冲突检查须提供引用")
                 for anchor in check.citations:
                     check_anchor(self.repo, anchor.model_dump(), allowed=allowed)
+            precheck_summary = self._precheck_summary(target, r.findings, r.checks)
+            summary_line = (
+                precheck_summary["summary"]
+                if precheck_summary["status"] == "supported"
+                else precheck_summary["summary"] + "；仍需人工核对"
+            )
             self.review(
                 target["id"],
                 "precheck",
                 "\n".join(
                     [
+                        summary_line,
                         *r.findings,
                         *[
                             f"{check.dimension} · {check.status} · {check.statement} · {check.reason}"
                             for check in r.checks
                         ],
                     ]
-                )
-                or "未报告问题；仍需人工核对",
+                ),
                 actor="ai",
             )
         else:
@@ -985,6 +1164,8 @@ class Knowledge:
             "findings": r.findings,
             "checks": [check.model_dump(mode="json") for check in r.checks],
         }
+        if precheck_summary is not None:
+            result["precheck"] = precheck_summary
         self.db.execute(
             "INSERT INTO kw_submissions(job_id,attempt_id,submission_key,result_digest,accepted,result_json,created_at) VALUES(?,?,?,?,1,?,?)",
             (r.job_id, r.attempt_id, r.submission_key, dig, encoded(result), now()),
@@ -1088,6 +1269,7 @@ class Knowledge:
     @atomic
     def scan(self, limit=50):
         count = 0
+        rel_ctx = build_relation_context(self.repo)
         rows = self.db.execute("SELECT id FROM documents ORDER BY rowid").fetchall()
         for row in rows:
             r = self.repo.get_document(row[0])
@@ -1100,18 +1282,48 @@ class Knowledge:
             if count >= limit:
                 break
             # Preserve equivalence evidence independently of source quality approval.
+            diff_by_earlier: dict[str, list[str]] = {}
             for earlier in self.db.execute(
                 "SELECT id FROM documents WHERE source_id=? AND canonical_url=? AND id<>?",
                 (r.source_id, r.canonical_url, r.record_id),
             ).fetchall():
                 previous = self.repo.get_document(earlier[0])
-                if material(previous) == material(r):
+                diff = compare_materials(previous, r)
+                if diff.equivalent:
                     self.db.execute(
                         "INSERT OR IGNORE INTO kw_observations VALUES(?,?,?)",
                         (
                             "equivalent:" + previous.record_id + ":" + r.record_id,
                             fp,
-                            encoded({"reason": "正文、关键字段及附件一致", "checked_at": now()}),
+                            encoded(
+                                {
+                                    "reason": "共用业务字段一致",
+                                    "changed_fields": [],
+                                    "changed_observation_fields": list(
+                                        diff.changed_observation_fields
+                                    ),
+                                    "checked_at": now(),
+                                }
+                            ),
+                        ),
+                    )
+                else:
+                    diff_by_earlier[previous.record_id] = list(diff.changed_fields)
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO kw_observations VALUES(?,?,?)",
+                        (
+                            "diff:" + previous.record_id + ":" + r.record_id,
+                            fp,
+                            encoded(
+                                {
+                                    "equivalent": False,
+                                    "changed_fields": list(diff.changed_fields),
+                                    "changed_observation_fields": list(
+                                        diff.changed_observation_fields
+                                    ),
+                                    "checked_at": now(),
+                                }
+                            ),
                         ),
                     )
             self.db.execute(
@@ -1125,7 +1337,23 @@ class Knowledge:
             targets = [d[0] for d in deps] or [None]
             for target in targets:
                 iid = fingerprint([r.record_id, fp, target])
-                state = self.dependency(target) if target else "unknown"
+                state = self.dependency(target, _rel_ctx=rel_ctx) if target else "unknown"
+                changed_fields: list[str] = []
+                if target:
+                    dep_records = [
+                        row[0]
+                        for row in self.db.execute(
+                            "SELECT target_id FROM kw_dependencies WHERE version_id=? AND kind='record'",
+                            (target,),
+                        ).fetchall()
+                    ]
+                    changed_fields = list(
+                        dict.fromkeys(
+                            field
+                            for dep_id in dep_records
+                            for field in diff_by_earlier.get(dep_id, [])
+                        )
+                    )
                 self.db.execute(
                     "INSERT OR IGNORE INTO kw_impacts(id,source_id,version_id,reason,state,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
                     (
@@ -1137,6 +1365,7 @@ class Knowledge:
                         encoded(
                             {
                                 "dependency_state": state,
+                                "changed_fields": changed_fields,
                                 "suggested_topics": [
                                     t["id"]
                                     for t in self.listing("topics")
@@ -1178,10 +1407,13 @@ class Knowledge:
                 "INSERT OR REPLACE INTO kw_observations VALUES(?,?,?)",
                 (key, fp, encoded(topic["data"])),
             )
+        if sync_relation_impacts(self, context=rel_ctx):
+            # 写入新法律关系影响后重建新鲜快照，绝不沿用写入前快照。
+            rel_ctx = build_relation_context(self.repo)
         # Knowledge withdrawal/new official version and known date boundaries affect pages too.
         for vrow in self.db.execute("SELECT id FROM kw_versions").fetchall():
             vid = vrow[0]
-            state = self.dependency(vid)
+            state = self.dependency(vid, _rel_ctx=rel_ctx)
             v = self.version(vid)
             c = v["content"]
             checks = []

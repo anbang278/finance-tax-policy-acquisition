@@ -4,7 +4,7 @@
 
 ## 启动与事实入口
 
-开始任务先读根 `README.md`、`docs/development/prd.md`、`docs/verification/acceptance-report.md` 和受影响专题。当前行为以运行代码与当前设计、操作文档交叉核验；`docs/history/` 只保留历史证据，不作为当前能力证明。`LOCAL_DEMO_READY` 仅是本地环境检查状态，不证明来源可访问、模型质量或正式权限隔离。
+日常采集与状态查询先读根 `RUNTIME.md` 和所需 Skill；研发维护先读根 `README.md`、`docs/development/prd.md`、`docs/verification/acceptance-report.md` 和受影响专题。当前行为以运行代码与当前设计、操作文档交叉核验；`docs/history/` 只保留历史证据，不作为当前能力证明。`LOCAL_DEMO_READY` 仅是本地环境检查状态，不证明来源可访问、模型质量或正式权限隔离。
 
 ## 修改与安全边界
 

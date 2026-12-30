@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import secrets
 import signal
@@ -24,6 +25,11 @@ from ftr.management import effective_plan, operations, process_commands
 from ftr.rules import atomic_json
 from ftr.scheduler import Scheduler
 
+STATE_KEYS = frozenset({"token", "instance_id", "pid", "directory", "port"})
+PUBLIC_KEYS = ("pid", "directory", "instance_id", "state", "activity", "at")
+CONTROL_KEYS = frozenset(PUBLIC_KEYS)
+REQUIRED_CONTROL_KEYS = frozenset({"pid", "directory", "instance_id", "state", "activity"})
+
 
 class LoopbackControlServer(ThreadingHTTPServer):
     """Bind the fixed numeric loopback address without reverse DNS on startup."""
@@ -34,31 +40,108 @@ class LoopbackControlServer(ThreadingHTTPServer):
         self.server_port = self.server_address[1]
 
 
-def identity(root: Path) -> dict | None:
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _valid_state(state: object, resolved: Path) -> bool:
+    return (
+        isinstance(state, dict)
+        and set(state) == STATE_KEYS
+        and type(state["port"]) is int
+        and 1 <= state["port"] <= 65535
+        and _positive_int(state["pid"])
+        and state["directory"] == str(resolved)
+        and _nonempty_str(state["token"])
+        and _nonempty_str(state["instance_id"])
+    )
+
+
+def _valid_control_response(result: object, state: dict, resolved: Path) -> bool:
+    if not isinstance(result, dict):
+        return False
+    keys = set(result)
+    if not (REQUIRED_CONTROL_KEYS <= keys <= CONTROL_KEYS):
+        return False
+    if "at" in result and not _nonempty_str(result["at"]):
+        return False
+    return (
+        _positive_int(result["pid"])
+        and result["pid"] == state["pid"]
+        and result["directory"] == str(resolved)
+        and result["directory"] == state["directory"]
+        and _nonempty_str(result["instance_id"])
+        and result["instance_id"] == state["instance_id"]
+        and result["state"] == "RUNNING"
+        and isinstance(result["activity"], dict)
+    )
+
+
+def _scheduler_lock_path(root: Path) -> Path:
+    lock_path = root / ".scheduler.lock"
+    if lock_path.is_symlink():
+        raise ValueError("调度锁路径无效")
+    return lock_path
+
+
+def _scheduler_lock_released(root: Path) -> bool:
+    lock_path = _scheduler_lock_path(root)
+    try:
+        with portalocker.Lock(str(lock_path), timeout=0):
+            return True
+    except portalocker.exceptions.LockException:
+        return False
+
+
+def _clear_owned_state(root: Path, instance: str) -> None:
     path = root / ".worker.json"
+    try:
+        if path.is_symlink():
+            return
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("instance_id") == instance:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def identity(
+    root: Path, *, expected_instance: str | None = None, timeout: float = 1.0
+) -> dict | None:
+    resolved = root.resolve()
+    path = resolved / ".worker.json"
     if path.is_symlink():
         raise ValueError("后台状态路径无效")
     try:
-        state = json.loads(path.read_text())
-        if (
-            not isinstance(state, dict)
-            or type(state.get("port")) is not int
-            or not 1 <= state["port"] <= 65535
-            or state.get("directory") != str(root.resolve())
-            or not isinstance(state.get("token"), str)
-        ):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not _valid_state(state, resolved):
             return None
-        with httpx.Client(trust_env=False, timeout=1) as client:
+        if expected_instance is not None and state["instance_id"] != expected_instance:
+            return None
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
             response = client.get(
                 f"http://127.0.0.1:{state['port']}/control", headers={"X-FTR-Token": state["token"]}
             )
             response.raise_for_status()
             result = response.json()
-        if any(result.get(key) != state.get(key) for key in ("instance_id", "directory", "pid")):
+        if not _valid_control_response(result, state, resolved):
             return None
-        if result["directory"] != str(root.resolve()):
-            return None
-        return {**state, **result}
+        verified = {
+            "token": state["token"],
+            "port": state["port"],
+            "pid": state["pid"],
+            "directory": str(resolved),
+            "instance_id": state["instance_id"],
+            "state": result["state"],
+            "activity": dict(result["activity"]),
+        }
+        if "at" in result:
+            verified["at"] = result["at"]
+        return verified
     except (OSError, ValueError, KeyError, httpx.HTTPError):
         return None
 
@@ -66,7 +149,7 @@ def identity(root: Path) -> dict | None:
 def public_status(root: Path) -> dict:
     state = identity(root)
     if state:
-        return {k: v for k, v in state.items() if k not in ("token", "port")}
+        return {key: state[key] for key in PUBLIC_KEYS if key in state}
     return {"state": "STOPPED", "next_step": "本机管理操作会按需启动后台；电脑重启后须重新启动。"}
 
 
@@ -74,13 +157,14 @@ def ensure_worker(settings: RuntimeSettings) -> dict:
     root = settings.data_dir.resolve()
     if not (root / "database.sqlite3").is_file():
         raise ValueError("资料库不存在，不会自动初始化")
-    with portalocker.Lock(str(root / ".worker-start.lock"), timeout=1):
+    start_lock = root / ".worker-start.lock"
+    if start_lock.is_symlink():
+        raise ValueError("后台启动锁路径无效")
+    with portalocker.Lock(str(start_lock), timeout=1):
         state = identity(root)
         if state:
             return public_status(root)
-        lock_path = root / ".scheduler.lock"
-        if lock_path.is_symlink():
-            raise ValueError("调度锁路径无效")
+        lock_path = _scheduler_lock_path(root)
         try:
             with portalocker.Lock(str(lock_path), timeout=0):
                 pass
@@ -118,7 +202,7 @@ def ensure_worker(settings: RuntimeSettings) -> dict:
             )
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            state = identity(root)
+            state = identity(root, expected_instance=instance)
             if state and state["instance_id"] == instance:
                 return public_status(root)
             if process.poll() is not None:
@@ -126,19 +210,50 @@ def ensure_worker(settings: RuntimeSettings) -> dict:
             time.sleep(0.05)
         # Stop only the spawned handle, never an unverified recorded PID.
         process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
         raise ValueError("后台握手超时")
 
 
-def stop_owned(root: Path) -> bool:
-    state = identity(root)
+def stop_owned(root: Path, *, timeout: float = 10.0) -> bool:
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("停止等待时间必须为非负有限数值")
+    resolved = root.resolve()
+    state = identity(resolved)
     if not state:
         return False
-    with httpx.Client(trust_env=False, timeout=2) as client:
-        response = client.post(
-            f"http://127.0.0.1:{state['port']}/control", headers={"X-FTR-Token": state["token"]}
-        )
-        response.raise_for_status()
-    return True
+    _scheduler_lock_path(resolved)
+    target_instance = state["instance_id"]
+    try:
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            response = client.post(
+                f"http://127.0.0.1:{state['port']}/control",
+                headers={"X-FTR-Token": state["token"]},
+            )
+            response.raise_for_status()
+            acked = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise RuntimeError("后台停止请求失败") from None
+    if not _valid_control_response(acked, state, resolved):
+        raise ValueError("后台实例身份不匹配")
+
+    deadline = time.monotonic() + timeout
+    identity_gone = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if not identity_gone:
+            probe_timeout = max(0.05, min(1.0, remaining)) if remaining > 0 else 0.05
+            current = identity(resolved, expected_instance=target_instance, timeout=probe_timeout)
+            if current is None:
+                identity_gone = True
+        if identity_gone and _scheduler_lock_released(resolved):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("后台已请求停止，但调度锁尚未在期限内释放；请稍后重查状态")
+        time.sleep(min(0.02, remaining))
 
 
 def recover_record(repo, settings, record_id, stop):
@@ -195,11 +310,11 @@ def run(settings: RuntimeSettings, token: str, instance: str):
             checkpoint.set()
             self.do_GET()
 
-    if (root / ".scheduler.lock").is_symlink():
-        raise ValueError("调度锁路径无效")
-    with portalocker.Lock(str(root / ".scheduler.lock"), timeout=0):
+    lock_path = _scheduler_lock_path(root)
+    with portalocker.Lock(str(lock_path), timeout=0):
         server = LoopbackControlServer(("127.0.0.1", 0), Control)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
         atomic_json(
             root / ".worker.json",
             {
@@ -219,6 +334,8 @@ def run(settings: RuntimeSettings, token: str, instance: str):
                     for op in operations(root, limit=None)
                 ):
                     checkpoint.set()
+                if stop.is_set():
+                    break
                 atomic_json(
                     root / ".scheduler-heartbeat.json",
                     {
@@ -231,7 +348,8 @@ def run(settings: RuntimeSettings, token: str, instance: str):
                     },
                 )
 
-        threading.Thread(target=watch, daemon=True).start()
+        watch_thread = threading.Thread(target=watch, daemon=True)
+        watch_thread.start()
 
         def shutdown(*_args):
             stop.set()
@@ -309,9 +427,9 @@ def run(settings: RuntimeSettings, token: str, instance: str):
                     continue
                 stop.wait(0.5)
         finally:
+            stop.set()
             checkpoint.set()
-            server.shutdown()
-            server.server_close()
+            watch_thread.join(timeout=1)
             atomic_json(
                 root / ".scheduler-heartbeat.json",
                 {
@@ -322,6 +440,10 @@ def run(settings: RuntimeSettings, token: str, instance: str):
                     "activity": {"state": "STOPPED"},
                 },
             )
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=1)
+            _clear_owned_state(root, instance)
 
 
 if __name__ == "__main__":

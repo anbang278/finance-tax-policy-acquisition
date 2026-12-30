@@ -36,6 +36,8 @@ ftr --config /绝对路径/ftr.local.yaml workbench start --manage --open
 
 ## 备份与故障处理
 
+后台停止时先校验实例的本机握手，再等待该实例停止响应及调度锁释放。超时后先查 `workbench background-status` 与 `scheduler status`，不要手工删除锁。`research register`、`dispose` 和附件摘录仅通过本机 CLI 在明确授权下写入，普通网页预览不会执行这些操作。
+
 `backup create` 包含持久计划、轮次、草稿、命令队列及结果。管理会话、一次性入口、后台身份和进程日志不随备份恢复。恢复后需重新启动本机管理入口。
 
 需检查或停止后台时，使用 `workbench background-status` / `workbench background-stop`（可带同一绝对配置路径）。停止通过认证实例控制通道请求，在安全检查点退出，不能仅凭 PID 操作。

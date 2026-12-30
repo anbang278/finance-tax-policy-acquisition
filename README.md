@@ -1,7 +1,7 @@
 ---
 type: project_document
 status: active
-updated_at: 2026-10-03
+updated_at: 2026-12-30
 depends_on:
   - docs/development/prd.md
   - docs/verification/acceptance-report.md
@@ -12,6 +12,19 @@ confidence: implementation_verified_locally
 # 财税 AI 共创：政策获取子模块
 
 本项目从财政部政策发布和国家税务总局政策法规库获取公开资料，保存原始证据、日期出处和资料版本；经语义复核后，供带引用的研究使用。核心是一份 Python 包，既可从 CLI 运行，也可由 Codex/Hermes 的八个 Skill 调用；工作台用于只读查询与任务观察。
+
+## 从一个财税问题开始
+
+想知道某条规定是否影响已经整理的意见，可以先查本地证据。下面的示例分别核对正文第十条和附件目录第 66 项，输出需要补的原件、缺少的企业事实及待确认的变更范围。即使本地没有资料，也可先运行前两条命令。
+
+```sh
+ftr --version
+ftr research gaps --file docs/guides/examples/cit-gaps.json
+ftr search --query 企业所得税 --history
+ftr research watch --only-needs-review
+```
+
+示例文件来自源码包。`watch` 需要已有资料库，仅读取人工登记的采纳记录。详见[问题核查与变化追踪](docs/guides/evidence-review.md)、[版本验收](docs/verification/release-0.1.4.md)。
 
 ## 最简使用：一句话开始采集
 
@@ -25,7 +38,7 @@ confidence: implementation_verified_locally
 
 - **使用者**：按[安装与部署](docs/guides/installation.md)获取完整项目，让 AI 调用 setup 自动准备用户级环境，再按[使用流程](docs/guides/usage.md)运行；已有配置和数据会保留。迁移与故障处理见[运维手册](docs/guides/operations.md)。
 - **开发者**：从根目录运行 `uv sync --frozen --extra dev --extra web`；阅读[开发说明](docs/development/development.md)、[架构](ARCHITECTURE.md)和[回归要求](tests/REGRESSION.md)。
-- **Agent**：先读本页、[当前需求基线](docs/development/prd.md)、[验收记录](docs/verification/acceptance-report.md)和[Agent 契约](AGENTS.md)，再按任务阅读相关专题。`CONTRIBUTING.md` 提供贡献入口。
+- **Agent**：日常采集先读 [运行契约](RUNTIME.md) 和 controller；研发维护先读本页、[当前需求基线](docs/development/prd.md)、[验收记录](docs/verification/acceptance-report.md)和[Agent 契约](AGENTS.md)，再按任务阅读相关专题。`CONTRIBUTING.md` 提供贡献入口。
 
 
 ## 覆盖范围与环境要求
@@ -33,7 +46,7 @@ confidence: implementation_verified_locally
 | 使用范围 | 实际覆盖与日期语义 | 本机环境要求 |
 |---|---|---|
 | 财政部 `mof` | 仅“政策发布”栏目直接条目及直接附件；默认日期为栏目日期 | uv、Python 3.13、锁定核心依赖；HTTP 采集无需 Chromium |
-| 税务总局 `chinatax` | 仅登记的政策法规库栏目直接条目及直接附件；默认日期为成文日期 | 核心环境、Chromium、可用显示环境；浏览器会话与本机网络出口须源站接受 |
+| 税务总局 `chinatax` | 登记的政策法规库栏目、受信详情及直接附件，默认日期为成文日期 | 栏目采集需要 Chromium 和可用显示环境。经校验的定向详情可直接用 HTTP 访问，仍需源站接受请求 |
 | 本机查询工作台 | 已保存资料、任务、版本和原件；不代表官网实时状态 | 核心环境与 Web extra；无需 Chromium、无需政策源站网络 |
 | Linux 无桌面税务 | 与税务栏目范围相同；源站准入需实测 | Chromium 系统库、Xvfb/xauth；管理员系统安装由部署者完成，本轮桌面验收不含此场景 |
 
@@ -82,7 +95,7 @@ setup 自动准备用户级 uv、Python 3.13 和锁定依赖，优先复用可�
 
 ## 版本变更
 
-当前版本为 `0.1.3`；变更与升级边界见 [CHANGELOG](CHANGELOG.md)，验证证据见验收记录及 GitHub Actions。
+当前版本为 `0.1.4`；变更与升级边界见 [CHANGELOG](CHANGELOG.md)，验证证据见验收记录及 GitHub Actions。
 
 ## 许可证
 
@@ -130,7 +143,7 @@ Agent 可只读调用 `task list`、`task report --task ID` 和 `task missing --
 
 ## 企业所得税专题研究闭环（2026-11-06）
 
-新增官方URL清单补采、政策身份候选归组、时间与法律关系证据、独立预审四维检查、Wiki候选预览及结构化研究报告。数据库采用schema v6增量迁移。操作见[专题研究指南](docs/guides/topic-research.md)，本机工程、模型回放及真实源站状态见[升级记录](docs/verification/cit-research-loop/REPORT.md)。
+新增官方URL清单补采、政策身份候选归组、时间与法律关系证据、独立预审四维检查、Wiki候选预览及结构化研究报告。该阶段引入 schema v6，当前写入版本为 v8。操作见[专题研究指南](docs/guides/topic-research.md)，本机工程、模型回放及真实源站状态见[升级记录](docs/verification/cit-research-loop/REPORT.md)。
 
 
 ## 来源目录与逐源扩展（2026-11-06）
@@ -141,6 +154,10 @@ Agent 可只读调用 `task list`、`task report --task ID` 和 `task missing --
 
 新任务冻结来源栏目、日期语义和解析配置；续跑仍受当前精确主机信任约束。新增 `public_html`、`public_browser`适配器，保留列表、详情、浏览器 DOM 与原始响应的证据关系；访问限制和缺失解析规则明确报告。采集、语义复核、知识启用和 Wiki 发布继续分别设门禁。
 
-日常计划使用独立 `SchedulePlan.scope.source_ids`，新增登记项不会加入旧任务或旧计划。目录导入只改变“立即获取”本轮选源，仍须预览计划窗口并明确确认；本轮扩源交付不启用定时服务。每来源预算之外增加整批页数、资料数和字节限额。SQLite 写入迁移到 v7，旧资料及复核历史保留，Web 只读不迁移。
+日常计划使用独立 `SchedulePlan.scope.source_ids`，新增登记项不会加入旧任务或旧计划。目录导入只改变“立即获取”本轮选源，仍须预览计划窗口并明确确认；本轮扩源交付不启用定时服务。每来源预算之外增加整批页数、资料数和字节限额。该阶段扩展至 v7，旧资料及复核历史保留，Web 只读不迁移。
 
 使用方式见[来源目录指南](docs/guides/source-catalog.md)，参数见[配置指南](docs/guides/configuration.md)，真实样本及未完成项见[逐来源验证目录](docs/verification/source-expansion/)。登记数量、隔离回归与逐站真实访问分别判断，不以目录规模证明全国完整覆盖。
+
+## 低 token 定时采集（2026-11-11）
+
+Agent 可通过 `--view summary` 获取来源、任务与调度摘要，通过 `--progress-mode summary` 精简进度。已有命令默认 full，完整原件与报告可按入口查看。持续获取由已有 Python scheduler 执行，工作台与按需摘要提供状态反馈。使用、参数、离线基准及验收见 [低 token 采集指南](docs/guides/low-token-acquisition.md)。

@@ -57,7 +57,7 @@ def test_unknown_source_rejected_but_historical_task_readable():
 
 def test_schema_seven_migration_preserves_legacy_scope(tmp_path):
     repo = Repository(tmp_path)
-    assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert repo.db.execute("PRAGMA user_version").fetchone()[0] == 8
     assert "scope_json" in {r[1] for r in repo.db.execute("PRAGMA table_info(managed_plan)")}
     repo.close()
 
@@ -142,7 +142,7 @@ def test_v6_backup_and_restore_keep_original_task_bytes(tmp_path):
         old_dump = list(database.iterdump())
     migrated = Repository(root)
     assert migrated.task(task_id)["request_json"] == original_request
-    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
     migrated.close()
     backups = list(tmp_path.glob("v6-data-migration-*"))
     assert len(backups) == 1
@@ -154,7 +154,7 @@ def test_v6_backup_and_restore_keep_original_task_bytes(tmp_path):
         assert database.execute("PRAGMA user_version").fetchone()[0] == 6
     reread = Repository(restored)
     assert reread.task(task_id)["request_json"] == original_request
-    assert reread.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert reread.db.execute("PRAGMA user_version").fetchone()[0] == 8
     reread.close()
 
 

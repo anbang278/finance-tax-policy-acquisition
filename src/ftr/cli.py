@@ -20,14 +20,26 @@ from ftr.repair import candidate_report, prepare_candidate
 from ftr.repository import Repository
 from ftr.research import ResearchContext, ResearchDraft, assess_and_render
 from ftr.runtime import Collector, data_lock
+from ftr.summary import response_summary, task_list_item
 
 
 def data_dir() -> Path:
     return load_settings().data_dir
 
 
+class _BuildVersion(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        from ftr.update_check import local_identity
+
+        print(json.dumps(local_identity()))
+        parser.exit()
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="ftr", description="财税公开资料采集（本地演示）")
+    root.add_argument(
+        "--version", action=_BuildVersion, nargs=0, help="离线显示版本、提交、修改标记和安装类型"
+    )
     root.add_argument("--config", type=Path, help="运行配置 YAML；全局参数置于子命令之前")
     root.add_argument("--data-dir", type=Path, help="覆盖运行数据目录")
     commands = root.add_subparsers(dest="command", required=True)
@@ -56,6 +68,12 @@ def parser() -> argparse.ArgumentParser:
     catalog.add_argument("--region")
     catalog.add_argument("--authority")
     catalog.add_argument("--category")
+    catalog.add_argument("--ids", nargs="+", help="精确选择来源目录 ID，包含待接入项")
+    catalog.add_argument("--view", choices=["summary", "full"], default="full")
+    catalog.add_argument("--page", type=int, default=1)
+    catalog.add_argument("--page-size", type=int, default=20)
+    collect.add_argument("--view", choices=["summary", "full"], default="full")
+    collect.add_argument("--progress-mode", choices=["periodic", "summary"])
     collect.add_argument(
         "--urls-file", type=Path, help="官方定向清单JSON数组，含source_id/url/title/topic_id/reason"
     )
@@ -78,15 +96,23 @@ def parser() -> argparse.ArgumentParser:
     listing.add_argument("--state")
     listing.add_argument("--page", type=int, default=1)
     listing.add_argument("--page-size", type=int, default=20)
+    listing.add_argument("--view", choices=["summary", "full"], default="full")
     for action in ("status", "report", "missing", "resume", "pause", "cancel"):
         item = task.add_parser(action)
         item.add_argument("--task", required=True)
+        if action in ("status", "report", "resume"):
+            item.add_argument("--view", choices=["summary", "full"], default="full")
+        if action == "resume":
+            item.add_argument("--progress-mode", choices=["periodic", "summary"])
     decision = commands.add_parser("decision").add_subparsers(dest="action", required=True)
     decision.add_parser("list").add_argument("--task", required=True)
     decision.add_parser("submit").add_argument("--file", required=True, type=Path)
     search = commands.add_parser("search")
     search.add_argument("--query", required=True)
     search.add_argument("--include-limited", action="store_true")
+    search.add_argument(
+        "--history", action="store_true", help="显式只读历史与最新待审身份状态，不混入研究"
+    )
     for name in ("document", "evidence"):
         subcommands = commands.add_parser(name).add_subparsers(dest="action", required=True)
         subcommands.add_parser("show").add_argument("--id", required=True)
@@ -113,6 +139,21 @@ def parser() -> argparse.ArgumentParser:
     prepare.add_argument("--query", required=True)
     prepare.add_argument("--context", type=Path, help="研究背景JSON，区分所属期、申报日与指定法源")
     research.add_parser("submit").add_argument("--file", required=True, type=Path)
+    from ftr.research_register import add_research_parsers
+
+    add_research_parsers(research)
+    research.add_parser("note-add", help="为已保存但未完整读取的附件录入单条原文摘录").add_argument(
+        "--file", required=True, type=Path
+    )
+    research.add_parser("note-confirm", help="人工复核并显式确认附件补录摘要").add_argument(
+        "--file", required=True, type=Path
+    )
+    research.add_parser("notes", help="只读回看资料附件补录历史与原件核验状态").add_argument(
+        "--record-id", required=True
+    )
+    research.add_parser("gaps", help="只读核验问题补证清单与附件预检，不采集不写库").add_argument(
+        "--file", required=True, type=Path
+    )
     export = commands.add_parser("export")
     export.add_argument("--query", required=True)
     export.add_argument("--output", required=True, type=Path)
@@ -139,9 +180,16 @@ def parser() -> argparse.ArgumentParser:
     scheduler = commands.add_parser(
         "scheduler", help="持续回看、定时采集与自动补漏（默认关闭）"
     ).add_subparsers(dest="action", required=True)
-    scheduler.add_parser("run", help="前台运行；启用配置后由 systemd 托管")
-    scheduler.add_parser("status", help="只读查看计划、心跳、积压与来源异常")
-    scheduler.add_parser("preview", help="只读预览执行时点与冻结日期窗口")
+    scheduler.add_parser("run", help="前台运行；启用配置后由 systemd 托管").add_argument(
+        "--progress-mode", choices=["periodic", "summary"]
+    )
+    for action in ("status", "preview"):
+        command = scheduler.add_parser(action, help="只读查看计划或状态")
+        command.add_argument("--view", choices=["summary", "full"], default="full")
+        if action == "status":
+            command.add_argument("--source", help="只查看一个来源的运行状态")
+            command.add_argument("--page", type=int, default=1)
+            command.add_argument("--page-size", type=int, default=20)
     scheduler.add_parser("resume", help="处理故障后恢复来源，不清除人工任务标记").add_argument(
         "--source", choices=list(load_sources().sources), required=True
     )
@@ -149,6 +197,12 @@ def parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> OperationResponse:
+    if getattr(args, "page", 1) < 1 or not 1 <= getattr(args, "page_size", 20) <= 100:
+        raise ValueError("分页参数无效")
+    return response_summary(args, _run(args))
+
+
+def _run(args: argparse.Namespace) -> OperationResponse:
     overrides: dict = {}
     if getattr(args, "data_dir", None) is not None:
         overrides["data_dir"] = args.data_dir
@@ -164,6 +218,8 @@ def run(args: argparse.Namespace) -> OperationResponse:
             for key in ("max_pages", "max_documents")
             if getattr(args, key) is not None
         }
+    if getattr(args, "progress_mode", None) is not None:
+        overrides.setdefault("collection", {})["progress_mode"] = args.progress_mode
     settings = load_settings(getattr(args, "config", None), overrides=overrides)
     root = settings.data_dir
     if args.command in ("knowledge", "wiki"):
@@ -186,20 +242,23 @@ def run(args: argparse.Namespace) -> OperationResponse:
     if args.command == "scheduler":
         from ftr.config import SchedulerSettings
         from ftr.management import effective_plan
+        from ftr.schedule_plan import SchedulePlan, ScheduleScope
         from ftr.scheduler import preview, resume_source, run_scheduler, status
 
+        plan = effective_plan(root, settings.scheduler)
         settings = settings.model_copy(
-            update={
-                "scheduler": SchedulerSettings.model_validate(
-                    effective_plan(root, settings.scheduler)["settings"]
-                )
-            }
+            update={"scheduler": SchedulerSettings.model_validate(plan["settings"])}
         )
 
         if args.action == "run" and settings.scheduler.enabled:
             emit_notice(check_for_updates(settings))
         result = (
-            preview(settings.scheduler)
+            preview(
+                SchedulePlan(
+                    settings=settings.scheduler,
+                    scope=ScheduleScope.model_validate(plan["scope"]),
+                )
+            )
             if args.action == "preview"
             else status(root, settings.scheduler)
             if args.action == "status"
@@ -207,6 +266,8 @@ def run(args: argparse.Namespace) -> OperationResponse:
             if args.action == "resume"
             else run_scheduler(settings)
         )
+        if args.action == "status" and args.source:
+            result["sources"] = [s for s in result["sources"] if s["source_id"] == args.source]
         return OperationResponse(
             operation=f"scheduler {args.action}",
             status=result.get("state", "COMPLETED"),
@@ -274,13 +335,19 @@ def run(args: argparse.Namespace) -> OperationResponse:
     if args.command == "sources":
         from ftr.sources import catalog_entries
 
+        entries = catalog_entries()
         items = [
             item
-            for item in catalog_entries()
+            for item in entries
             if (not args.region or item["region"] == args.region)
             and (not args.authority or item["authority_id"] == args.authority)
             and (not args.category or args.category in item["categories"])
+            and (not args.ids or item["source_id"] in args.ids)
         ]
+        if args.ids:
+            known = {item["source_id"] for item in entries}
+            if set(args.ids) - known:
+                raise ValueError("来源目录 ID 不存在: " + ",".join(sorted(set(args.ids) - known)))
         return OperationResponse(operation="sources", status="COMPLETED", data={"items": items})
     if args.command == "doctor":
         sources = load_sources()
@@ -325,6 +392,10 @@ def run(args: argparse.Namespace) -> OperationResponse:
             ),
         )
     if args.command == "schema":
+        from ftr.attachment_notes import NoteAddInput, NoteConfirmInput
+        from ftr.research_gaps import ResearchGapRequest
+        from ftr.research_register import DisposeRequest, RegisterRequest
+
         return OperationResponse(
             operation="schema",
             status="COMPLETED",
@@ -336,6 +407,11 @@ def run(args: argparse.Namespace) -> OperationResponse:
                 ).ProcessingResult.model_json_schema(),
                 "semantic_decision": SemanticDecision.model_json_schema(),
                 "research_draft": ResearchDraft.model_json_schema(),
+                "research_gaps": ResearchGapRequest.model_json_schema(),
+                "research_register": RegisterRequest.model_json_schema(),
+                "research_dispose": DisposeRequest.model_json_schema(),
+                "research_note_add": NoteAddInput.model_json_schema(),
+                "research_note_confirm": NoteConfirmInput.model_json_schema(),
                 "extraction_rules": __import__(
                     "ftr.rules", fromlist=["Rules"]
                 ).Rules.model_json_schema(),
@@ -370,14 +446,27 @@ def run(args: argparse.Namespace) -> OperationResponse:
                 },
             )
     readonly = (
-        args.command
-        in ("search", "document", "evidence", "candidate", "research", "export", "release")
+        args.command in ("search", "document", "evidence", "candidate", "export", "release")
+        or (
+            args.command == "research"
+            and args.action not in ("register", "dispose", "note-add", "note-confirm")
+        )
         or (args.command == "decision" and args.action == "list")
         or (args.command == "repair" and args.action == "context")
         or (args.command == "task" and args.action in ("list", "report", "missing"))
     )
     if readonly:
         return read_operation(args, root)
+    if args.command == "research" and args.action in ("register", "dispose"):
+        from ftr.research_register import run_write_cli
+
+        return run_write_cli(root, args)
+    if (
+        args.command == "research"
+        and args.action in ("note-add", "note-confirm")
+        and not (root / "database.sqlite3").is_file()
+    ):
+        raise FileNotFoundError("任务数据库不存在；请先采集资料")
     request = None
     if args.command == "collect":
         if args.request:
@@ -474,6 +563,17 @@ def run(args: argparse.Namespace) -> OperationResponse:
                     status=record.quality_state.upper(),
                     data={"record_id": record.record_id},
                 )
+            if args.command == "research" and args.action in ("note-add", "note-confirm"):
+                from ftr.attachment_notes import add_note_from_file, confirm_note_from_file
+
+                result = (
+                    add_note_from_file(repo, args.file)
+                    if args.action == "note-add"
+                    else confirm_note_from_file(repo, args.file)
+                )
+                return OperationResponse(
+                    operation=f"research {args.action}", status="COMPLETED", data=result
+                )
             if args.command == "repair":
                 from ftr.rule_repair import (
                     activate,
@@ -545,6 +645,27 @@ def read_operation(args, root):
             status="COMPLETED",
             data={"markdown": candidate_report(root, args.candidate)},
         )
+    if args.command == "research" and args.action == "gaps":
+        from ftr.research_gaps import evaluate_research_gaps
+
+        return OperationResponse(
+            operation="research gaps",
+            status="COMPLETED",
+            data=evaluate_research_gaps(root, args.file),
+        )
+    if args.command == "search":
+        from ftr.research_gaps import search_with_diagnostics
+
+        return OperationResponse(
+            operation="search",
+            status="COMPLETED",
+            data=search_with_diagnostics(
+                root,
+                args.query,
+                include_limited=args.include_limited,
+                include_history=args.history,
+            ),
+        )
     repo = Repository(root, readonly=True)
     try:
         if args.command == "task":
@@ -554,16 +675,19 @@ def read_operation(args, root):
                 where, params = (" WHERE state=?", [args.state]) if args.state else ("", [])
                 total = repo.db.execute("SELECT COUNT(*) FROM tasks" + where, params).fetchone()[0]
                 rows = repo.db.execute(
-                    "SELECT id FROM tasks"
-                    + where
-                    + " ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
+                    "SELECT * FROM tasks" + where + " ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
                     [*params, args.page_size, (args.page - 1) * args.page_size],
                 ).fetchall()
                 return OperationResponse(
                     operation="task list",
                     status="COMPLETED",
                     data={
-                        "items": [task_report(repo.db, row[0]) for row in rows],
+                        "items": [
+                            task_list_item(row)
+                            if args.view == "summary"
+                            else task_report(repo.db, row["id"])
+                            for row in rows
+                        ],
                         "total": total,
                         "page": args.page,
                         "page_size": args.page_size,
@@ -617,12 +741,24 @@ def read_operation(args, root):
                 status="COMPLETED",
                 data=failure_context(repo, args.failure),
             )
+        if args.command == "research" and args.action in ("watch", "list", "show"):
+            from ftr.research_register import run_read_command
+
+            return run_read_command(repo, args)
         if args.command == "research" and args.action == "submit":
             draft = ResearchDraft.model_validate_json(args.file.read_text(encoding="utf-8"))
             return OperationResponse(
                 operation="research submit",
                 status="COMPLETED",
                 data=assess_and_render(repo, draft),
+            )
+        if args.command == "research" and args.action == "notes":
+            from ftr.attachment_notes import list_notes
+
+            return OperationResponse(
+                operation="research notes",
+                status="COMPLETED",
+                data=list_notes(repo, args.record_id),
             )
         records = repo.search(args.query, getattr(args, "include_limited", False))
         if args.command == "export":

@@ -1,47 +1,18 @@
 ---
 name: controller
-description: 接收财税政策采集或研究任务，确定范围与来源，调用本地 ftr 命令并处理待复核资料。
+description: 确认财税资料来源与日期，调用本地采集和定时服务，通过摘要查询进度与故障。
 ---
 
 # 财税资料主控
 
-先读取插件的 `DESIGN_CONSTITUTION.md` 和 `ARCHITECTURE.md`。首次操作先复用 `setup` Skill，按来源目录选择登记ID（多个以逗号分隔），保留 mof/chinatax/all 兼容入口，读取 runner 与配置；后续优先使用绝对 runner 调用，避免宿主 Python 环境污染。确认运行环境 `ftr doctor --mode local-demo` 返回的状态及分项检查。使用宿主继承的绝对 `FTR_CONFIG`/`FTR_DATA_DIR` 或显式全局参数，不自行切换资料目录。doctor 不证明源站访问；Linux 有界面税务采集缺显示环境时使用部署者配置的 Xvfb，缺依赖则报告阻塞。通过 `ftr sources` 查看中央及地方的逐栏目登记、真实样本状态与缺口；只有登记ID可进入采集请求，目录占位不构成可采集来源。
+先读插件根 `RUNTIME.md`。首次或运行身份变化时使用 setup，保存返回的绝对 runner、配置、资料目录和版本。普通查询、续跑直接复用；环境错误再诊断。来源已知时调用 `sources --ids ID... --view summary`，未知时按地区/机构/类别筛选并分页；selectable 与 collectable 分别表达可配置与实际验证。
 
-发起采集前，先从用户原话确定时间范围。用户给出明确起止日期，或“2026 年”“上个月”“最近 30 天”等可唯一换算的区间时，将其转换为具体起止日并在执行前告知用户。“最近”“近期”“最新政策”等没有确定长度的说法，以及只给出起点或终点，都视为时间范围未明确。此时先反问用户希望采集哪个时间段；收到答案前不要调用 `ftr collect`，不要自行采用过去一年或其他默认区间。可简短询问：“您希望获取哪个时间范围的政策？请给出起止日期，或说明如‘最近 30 天’。”
+明确来源和日期后，先 `collect --preview --view summary` 展示日期口径及每来源/整批预算。明确来源可映射为登记 ID；“财税”“税务局”等歧义需澄清。“最近”等缺少长度，或只有单侧日期时先补齐。相对日期按用户本地日期换算并告知。用户提供官方 URL 清单时依 `docs/guides/topic-research.md` 通过 `--urls-file` 使用冻结清单。
 
-调用 `ftr collect` 或 `ftr task resume` 后读取 JSON 状态。`WAITING_DECISION` 时使用 `ftr decision list --task ID`，按需加载 `semantic-review`。研究时加载 `research`。读取 data.stop_reasons、remaining_queue、resume_argv；达到批次预算时报告进度并等待用户要求续跑，不自动连续运行。stderr 进度是最后检查点，不是全量完成百分比。遇到 data.failure_ids 时先按类别区分：TRANSIENT_NETWORK 报告网络失败，ACCESS_RESTRICTED 停止，不因这些类别生成结构规则。只有 STRUCTURE_DRIFT 且已有该来源可信Repair样本时加载 repair，执行规则验证、自动本机启用与续跑闭环；新增public profile的结构缺口交普通工程接入，不让受限Repair修改共享适配器或登记表；访问限制与未知故障停止并报告。打开查询页交给 `workbench`。
+手动执行 `collect ... --view summary --progress-mode summary`；“继续”对绑定任务执行一批 `task resume --task ID --view summary --progress-mode summary`。缺少任务绑定时 `task list --view summary`，依据来源/日期匹配，多候选再询问。需要请求文件时使用 full 预览，摘要不能当作请求文件。
 
-不要把 `PARTIAL`、`BLOCKED` 或 `WAITING_DECISION` 写成完成。不要启用未知来源、修改正式资料状态、批准未知 Python 候选或调用未开放的正式发布器。当前版本为本地演示，不能承诺已具备正式 Level 4 权限隔离。
+持续采集交已有 scheduler。按 `docs/guides/low-token-acquisition.md` 准备预览和有效计划。用户明确授权来源、频率、回看窗口并启用后，由 Python 自动续跑及补漏。Agent 查询 `scheduler status --view summary`，单源问题加 `--source ID`。配置和日常询问不构成启用授权。
 
+读取 data.report 的四项 completion、sources、stop_reasons、队列、缺失/限制计数、活动故障组和 next_step。向用户说明已保存、未完成、原因、下一步及查看入口；示例有省略数量，按需用 detail_argv 查看 full。WAITING_DECISION 只汇报待复核数量，用户另行要求复核时再加载 semantic-review。研究、知识加工分别由对应 Skill 处理。
 
-## 小白表达与范围保护
-
-财政部、财正部明确映射为 mof；税务总局、国家税务总局、税总明确映射为 chinatax。“财税”“税务局”等不能唯一确认来源时只作必要澄清。地方政策按目录匹配具体地区和栏目；未接入或受限栏目说明实际缺口，不改为其他来源。六类标签与36局覆盖矩阵不代表全国政策全集已采齐。调用前告知实际来源与日期口径；JSON 只用 schema 中字段，INPUT_ERROR 时修正请求，不改默认范围来凑成功。
-
-按用户本地日期换算“上个月”（上一个自然月）、“最近 30 天”（含今日的 30 个自然日）；“从去年开始”缺结束边界时追问结束时间。错误或不存在的日期需用户纠正，不猜补。
-
-当前会话记录已绑定任务；“继续”只对该任务执行一批 resume。缺绑定时先只读 task list，根据来源、日期与用户语境匹配；多个候选则用来源/范围作简短选择，不让用户复制任务 ID。“还差什么”“为什么没采到”读取 task report/task missing；“打开看看”交 workbench。用户取消后不续跑。
-
-## 每次采集后的五项说明
-
-用户给出官方文件清单时，将来源、URL、专题和选取理由写入 `OfficialTarget` 数组，通过 `collect --urls-file` 提交。可选文号仅供预期身份核对，实际身份以网页解析为准。日期与来源按已授权范围冻结，最多100项。空清单先纠正输入。来源允许主机、重定向、原件及附件处理沿用采集入口的检查。任务报告的 `explicit_url_list` 表示已知清单覆盖，后续通过原任务恢复失败项。操作示例见 `docs/guides/topic-research.md`。
-
-读取 data.report；旧响应没有报告时执行 task report --task ID。按来源说明已保存资料数、正文与附件、日期口径和查看入口；列出 missing_items 的标题或链接，未遍历范围的匹配数量未知；按 failures 的事实与 certainty 说明原因；给出 next_step 的行动、执行者与恢复条件；分别说明 completion 的覆盖、原件、可读性与复核。技术命令由 Agent 执行，普通用户不需要填写来源代码、任务 ID 或配置。
-
-日期字段为空仍可采集成功，不猜补、不单纯因日期缺失隔离；但日期未知资料不能声称属于指定区间。Office、扫描件已保存原件时说明如何下载阅读；重复采集不会增加解析能力。预算是单次共享的检查点预算，不是硬超时，也不是采集故障。达到预算后停止，等待用户说“继续”；修复验证也不能授权追加普通批次。
-
-## 已授权定时获取
-
-用户明确授权持续频率、回看窗口和登记来源时，按 docs/guides/scheduled-acquisition.md 使用 scheduler preview/status 并准备配置；默认关闭，没有持续采集/部署授权不启用或启动。已启用的 scheduler run 独立分批续跑和补漏，不套用手动任务每批等待“继续”的约定。只恢复自有任务，不清除人工暂停/取消；源站受限/结构故障待处理，不自动 Repair。WAITING_DECISION 不阻塞下一轮，但资料仍须复核。用户仅要求实现时不启动真实采集或安装常驻服务。
-
-### 本机工作台管理边界
-
-普通工作台仍只读；`--manage --open` 仅本人回环管理入口。开发实现不授权替用户提交实际结论或启动真实获取。网页命令必须经持久队列和既有写锁，复核保留不可覆盖轮次与证据摘要；重新处理开新轮，受限资料不得通过。
-
-## 项目更新提醒
-
-setup 报告的 update_check、运行入口的 stderr 和工作台版本状态均由 Python 检测。UPDATE_AVAILABLE 时简短说明本地提交与官方 main 提交，建议任务结束后更新并继续原请求；本地有修改时提醒保留。UNKNOWN/CHECK_FAILED 如实说明无法确认或检查失败，不中断原请求、不把同版本号当作已最新。可用绝对 runner 调用 `update check` 获取结构化结果，`--force` 请求重新检查（服务端限流仍须等待）。不自行下载、覆盖或执行 git pull；更新执行需要用户另行授权。
-
-## 扩源预览与冻结
-
-先用 `collect --preview` 或工作台目录预览所选栏目、日期口径和预算；新TaskRequest携带的来源快照须由当前登记生成，不能编辑快照扩大主机或规则。旧任务续跑保留原范围。日常计划采用SchedulePlan.scope.source_ids，新增登记不会自动加入授权计划；单次获取与日常计划范围分开。说明每来源及整批预算，按实际记录分别报告正文、附件、解析和复核状态。
+TRANSIENT_NETWORK 读取实际重试及恢复时间；ACCESS_RESTRICTED 停止并说明；仅 STRUCTURE_DRIFT 且已有可信 Repair 样本时，按 repair Skill 走受限门禁。public profile 缺口交工程接入。未知故障保留原件并诊断。定时来源故障须处理后明确恢复，人工暂停/取消按原规则处理。更新提示由 Python 提供，简短报告后继续当前请求。

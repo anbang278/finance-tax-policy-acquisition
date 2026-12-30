@@ -4,6 +4,8 @@
 
 ## 使用入口
 
+运行 `ftr --version` 可离线取得 `version`、`commit`、`dirty` 和 `install_type`。源码安装返回当前 Git 工作区状态，正式 wheel 返回构建时身份。无法证明的字段返回 `null`。这条命令不读取业务库，也不查询 GitHub。
+
 macOS/Linux：`sh scripts/run.sh update check`；Windows：`& .\scripts\run.ps1 update check`。直接安装 wheel 的用户可执行 `ftr update check`。追加 `--force` 绕过普通缓存，GitHub 明确限流时仍等待服务端指定时间。
 
 setup 完成后，以及 collect、task resume、workbench start、serve、已启用 scheduler run 的启动阶段自动检测。帮助、配置校验、状态查询、暂停和停止不发起检测。成功结果默认缓存 24 小时，失败退避 1 小时，每轮联网最多等待 3 秒。首次离线检查可能等待至截止时间，但原任务继续执行。

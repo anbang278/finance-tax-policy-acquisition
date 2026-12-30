@@ -49,7 +49,7 @@ from ftr.network import (
     shared_host_requests,
 )
 from ftr.repository import Repository
-from ftr.rules import Rules, StructureDrift, active_rules
+from ftr.rules import ListingPageMeta, Rules, StructureDrift, active_rules, extract_listing_page
 from ftr.sources import resolve_source
 
 
@@ -158,6 +158,8 @@ class Collector:
         self.incomplete_documents = 0
         self.detail_attempts = 0
         self._transient_streak = {}
+        self._progress_phase = None
+        self._progress_failures: set[tuple[str, str, str]] = set()
         self._progress_started = time.monotonic()
         counts = dict(
             self.repo.db.execute(
@@ -185,7 +187,11 @@ class Collector:
                 previous[signum] = signal.getsignal(signum)
                 signal.signal(signum, self._interrupt)
         reporter = threading.Thread(target=self._report_progress, args=(finished,), daemon=True)
-        reporter.start()
+        periodic = self.settings.collection.progress_mode == "periodic"
+        if periodic:
+            reporter.start()
+        else:
+            self._summary_progress("batch_started", task_id=task_id)
         try:
             return self._resume(task_id, bounded_source=bounded_source)
         except KeyboardInterrupt:
@@ -203,7 +209,17 @@ class Collector:
             )
         finally:
             finished.set()
-            reporter.join(timeout=1)
+            if periodic:
+                reporter.join(timeout=1)
+            else:
+                self._summary_progress(
+                    "batch_finished",
+                    task_id=task_id,
+                    state=self.repo.task(task_id)["state"],
+                    processed_documents=self.processed_documents,
+                    failure_count=len(self.failure_ids),
+                    stop_reasons=list(dict.fromkeys(self._stop_reasons)),
+                )
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
 
@@ -211,6 +227,14 @@ class Collector:
         self._interrupted = True
         if self.stop_event is not None:
             self.stop_event.set()
+
+    def _summary_progress(self, event, **facts):
+        if self.settings.collection.progress_mode == "summary":
+            print(
+                "ftr progress " + json.dumps({"event": event, **facts}, ensure_ascii=False),
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _report_progress(self, finished):
         while not finished.wait(self.settings.collection.progress_interval_seconds):
@@ -265,6 +289,12 @@ class Collector:
             "last_checkpoint": {"next_page": run["next_page"], "at": datetime.now(UTC).isoformat()},
             "stage": getattr(self, "_request_stage", "checkpoint"),
         }
+        phase = (source_id, self._progress_snapshot["stage"])
+        if phase != getattr(self, "_progress_phase", None):
+            self._progress_phase = phase
+            self._summary_progress(
+                "phase_changed", task_id=task_id, source_id=source_id, stage=phase[1]
+            )
 
     def _network_request(self, task_id, source_id, started, url, client=None):
         self._checkpoint(task_id, source_id, started)
@@ -289,6 +319,7 @@ class Collector:
         self._active_task = task_id
         task = self.repo.task(task_id)
         request = TaskRequest.from_saved(task["request_json"])
+        all_source_ids = list(request.source_ids)
         if bounded_source:
             request = request.model_copy(
                 update={"source_ids": [bounded_source], "max_pages": 1, "max_documents": 2}
@@ -335,12 +366,13 @@ class Collector:
                         warnings.append(f"{source_id}: {safe_message(exc)}")
                         self._stop_reasons.append("SOURCE_FAILURE")
                         continue
+                    direct_targeted = request.mode == "targeted" and config.adapter == "chinatax"
                     client: BoundedClient | BrowserSessionClient
                     client = (
                         BrowserSessionClient(
                             config.allowed_hosts, settings=self.settings.network, proxy=self.proxy
                         )
-                        if config.adapter in ("chinatax", "public_browser")
+                        if config.adapter in ("chinatax", "public_browser") and not direct_targeted
                         else BoundedClient(
                             config.allowed_hosts, settings=self.settings.network, proxy=self.proxy
                         )
@@ -366,6 +398,9 @@ class Collector:
                             page = None
                         elif config.adapter == "public_html":
                             adapter = self.make_adapter(source_id, config, client)
+                        elif direct_targeted:
+                            adapter = None
+                            page = None
                         else:
                             if browser is None:
                                 try:
@@ -398,9 +433,12 @@ class Collector:
                             else:
                                 page = browser.new_page()
                                 adapter = self.make_adapter(source_id, config, client, page)
-                        self.adapters[source_id] = adapter
-                        if source_id in self.rules:
-                            adapter.rules = self.rules[source_id]
+                        if adapter is not None:
+                            self.adapters[source_id] = adapter
+                            if source_id in self.rules:
+                                adapter.rules = self.rules[source_id]
+                        else:
+                            self.adapters.pop(source_id, None)
                         self.repo.audit(
                             task_id,
                             "rule_version",
@@ -434,15 +472,22 @@ class Collector:
                         )
                         snapshot = getattr(adapter, "last_response", None)
                         evidence_id = None
+                        failure_url = None
                         if snapshot and isinstance(exc, StructureDrift):
                             raw, url, media, _page_number = snapshot
+                            failure_url = url
                             if not getattr(self, "_current_response_accounted", False):
                                 self._received(task_id, source_id, len(raw))
                             evidence = self.evidence.save(raw, url, url, media)
                             self.repo.save_evidence(evidence)
                             evidence_id = evidence.evidence_id
                         failure_id = self._failure(
-                            task_id, source_id, exc, "discover", evidence_id=evidence_id
+                            task_id,
+                            source_id,
+                            exc,
+                            "discover",
+                            evidence_id=evidence_id,
+                            url=failure_url,
                         )
                         warnings.append(
                             f"{source_id}: {safe_message(exc)}（failure_id={failure_id}）"
@@ -466,7 +511,7 @@ class Collector:
         if self.repo.task(task_id)["pause_requested"]:
             self._stop_reasons.append("PAUSE_REQUESTED")
             warnings.append("收到暂停请求，检查点已保留")
-        runs = [self.repo.source_run(task_id, source_id) for source_id in request.source_ids]
+        runs = [self.repo.source_run(task_id, source_id) for source_id in all_source_ids]
         if self.repo.task(task_id)["cancel_requested"]:
             self.repo.set_task_state(task_id, "CANCELLED")
             self.repo.audit(
@@ -486,12 +531,24 @@ class Collector:
         failures = self.repo.db.execute(
             "SELECT COUNT(*) FROM discovered WHERE task_id=? AND state='FAILED'", (task_id,)
         ).fetchone()[0]
+        unresolved_failures = sum(
+            1
+            for (details_json,) in self.repo.db.execute(
+                "SELECT details_json FROM failures WHERE task_id=?", (task_id,)
+            )
+            if not (details := json.loads(details_json)).get("resolved")
+            and details.get("stage") != "attachment_extraction"
+        )
         attachments_pending = self.repo.db.execute(
             "SELECT COUNT(*) FROM attachment_work WHERE task_id=? AND state='PENDING'", (task_id,)
         ).fetchone()[0]
-        complete = not attachments_pending and all(
-            row["discovery_done"] and not self.repo.pending_refs(task_id, row["source_id"])
-            for row in runs
+        complete = (
+            not attachments_pending
+            and not unresolved_failures
+            and all(
+                row["discovery_done"] and not self.repo.pending_refs(task_id, row["source_id"])
+                for row in runs
+            )
         )
         if warnings or failures or not complete:
             state = "PARTIAL"
@@ -582,8 +639,25 @@ class Collector:
             "error_type": type(exc).__name__,
             "ref": {**ref.model_dump(mode="json"), "url": safe_url(ref.url)} if ref else None,
         }
+        if isinstance(exc, StructureDrift) and exc.code:
+            details["integrity_code"] = exc.code
+            if exc.details:
+                details["listing_integrity"] = exc.details
         failure_id = self.repo.add_failure(task_id, source_id, category, details)
         self.failure_ids.append(failure_id)
+        key = (source_id, category, stage)
+        seen = getattr(self, "_progress_failures", set())
+        if key not in seen:
+            seen.add(key)
+            self._progress_failures = seen
+            self._summary_progress(
+                "failure",
+                task_id=task_id,
+                source_id=source_id,
+                category=category,
+                stage=stage,
+                failure_id=failure_id,
+            )
         return failure_id
 
     def _remaining_bytes(self, task_id, source_id):
@@ -628,6 +702,304 @@ class Collector:
         ):
             raise BudgetReached("达到本次采集预算，请续跑")
 
+    def _load_listing_state(
+        self, task_id: str, source_id: str, config: SourceConfig
+    ) -> dict[str, Any]:
+        rows = self.repo.db.execute(
+            "SELECT page,evidence_id,request_url,final_url FROM listing_pages "
+            "WHERE task_id=? AND source_id=? ORDER BY page",
+            (task_id, source_id),
+        ).fetchall()
+        saved_pages: dict[int, str] = {}
+        seen_pages: set[str] = set()
+        for row in rows:
+            saved_pages[int(row["page"])] = str(row["evidence_id"])
+            seen_pages.add(str(row["evidence_id"]))
+        seen_urls = {
+            canonical_url(row[0])
+            for row in self.repo.db.execute(
+                "SELECT url FROM discovered WHERE task_id=? AND source_id=?",
+                (task_id, source_id),
+            )
+        }
+        audited: dict[tuple[int, str], dict[str, Any]] = {}
+        for row in self.repo.db.execute(
+            "SELECT details_json FROM audit WHERE task_id=? AND event='listing_page' ORDER BY id",
+            (task_id,),
+        ):
+            payload = json.loads(row["details_json"])
+            if (
+                payload.get("source_id") == source_id
+                and "page" in payload
+                and "evidence_id" in payload
+            ):
+                audited[(int(payload["page"]), str(payload["evidence_id"]))] = payload
+        baseline_total: int | None = None
+        baseline_rows: int | None = None
+        baseline_total_pages: int | None = None
+        baseline_inconsistent = False
+
+        def record_meta(total: int | None, rows_count: int | None, total_pages: int | None) -> None:
+            nonlocal baseline_total, baseline_rows, baseline_total_pages, baseline_inconsistent
+            if total is not None:
+                if baseline_total is None:
+                    baseline_total = total
+                elif baseline_total != total:
+                    baseline_inconsistent = True
+            if rows_count is not None:
+                if baseline_rows is None:
+                    baseline_rows = rows_count
+                elif baseline_rows != rows_count:
+                    baseline_inconsistent = True
+            if total_pages is not None:
+                if baseline_total_pages is None:
+                    baseline_total_pages = total_pages
+                elif baseline_total_pages != total_pages:
+                    baseline_inconsistent = True
+
+        for row in rows:
+            page_no = int(row["page"])
+            ev_id = str(row["evidence_id"])
+            cached = audited.get((page_no, ev_id))
+            if cached is not None:
+                record_meta(
+                    cached.get("total"),
+                    cached.get("rows"),
+                    cached.get("total_pages"),
+                )
+                continue
+            if config.adapter not in ("mof", "chinatax") or source_id not in self.rules:
+                continue
+            try:
+                evidence = self.repo.get_evidence(ev_id)
+                raw = self.evidence.read(evidence)
+            except (KeyError, OSError):
+                continue
+            url = str(row["final_url"] or config.entry)
+            restored: ListingPageMeta | None = None
+            for candidate_rules in (self.rules[source_id], Rules(source_id=source_id)):
+                try:
+                    restored = extract_listing_page(candidate_rules, raw, url, page_no).meta
+                    break
+                except StructureDrift:
+                    continue
+            if restored is not None:
+                record_meta(restored.total, restored.rows, restored.total_pages)
+
+        return {
+            "saved_pages": saved_pages,
+            "seen_pages": seen_pages,
+            "seen_urls": seen_urls,
+            "baseline_total": baseline_total,
+            "baseline_rows": baseline_rows,
+            "baseline_total_pages": baseline_total_pages,
+            "baseline_inconsistent": baseline_inconsistent,
+        }
+
+    def _listing_meta_for(
+        self,
+        source_id: str,
+        config: SourceConfig,
+        adapter: Any,
+        raw: bytes,
+        final_url: str,
+        page_number: int,
+    ) -> ListingPageMeta | None:
+        meta = getattr(adapter, "last_listing_meta", None)
+        if isinstance(meta, ListingPageMeta) and meta.page == page_number:
+            return meta
+        if config.adapter in ("mof", "chinatax") and source_id in self.rules:
+            page_size = (
+                getattr(adapter, "page_size", None) if config.adapter == "chinatax" else None
+            )
+            return extract_listing_page(
+                self.rules[source_id], raw, final_url or config.entry, page_number, page_size
+            ).meta
+        return None
+
+    def _validate_page_checkpoint(
+        self,
+        run: sqlite3.Row,
+        page_number: int,
+        state: dict[str, Any],
+    ) -> None:
+        if not 1 <= page_number <= 10_000:
+            raise StructureDrift(
+                f"分页检查点页码异常：{page_number}",
+                code="LISTING_PROGRESS_ERROR",
+                details={"page": page_number},
+            )
+        saved_pages: dict[int, str] = state["saved_pages"]
+        if saved_pages:
+            ordered = sorted(saved_pages)
+            if ordered != list(range(1, len(ordered) + 1)):
+                raise StructureDrift(
+                    "已保存列表页存在页码断层，无法保证完整覆盖",
+                    code="LISTING_PROGRESS_ERROR",
+                    details={"page": page_number, "saved_pages": ordered},
+                )
+            last_saved = ordered[-1]
+            if page_number <= last_saved:
+                raise StructureDrift(
+                    f"分页检查点倒退或重复请求已保存页码：第 {page_number} 页（已保存至第 {last_saved} 页）",
+                    code="LISTING_PROGRESS_ERROR",
+                    details={"page": page_number, "last_saved_page": last_saved},
+                )
+            if page_number != last_saved + 1:
+                raise StructureDrift(
+                    f"分页检查点发生跳页：期望第 {last_saved + 1} 页，实际请求第 {page_number} 页",
+                    code="LISTING_PROGRESS_ERROR",
+                    details={"page": page_number, "expected_page": last_saved + 1},
+                )
+        elif page_number > 1 and int(run["pages_count"]) == 0 and self.detail_limit is None:
+            raise StructureDrift(
+                f"尚未保存首页但分页检查点指向第 {page_number} 页",
+                code="LISTING_PROGRESS_ERROR",
+                details={"page": page_number},
+            )
+        baseline_total_pages = state["baseline_total_pages"]
+        if baseline_total_pages is not None and page_number > baseline_total_pages:
+            raise StructureDrift(
+                f"请求页码({page_number})超出已记录总页数({baseline_total_pages})",
+                code="LISTING_PAGE_MISMATCH",
+                details={"page": page_number, "baseline_total_pages": baseline_total_pages},
+            )
+
+    def _validate_discovered_page(
+        self,
+        run: sqlite3.Row,
+        page_number: int,
+        refs: list[DiscoveredRef],
+        next_page: int | None,
+        page_hash: str,
+        meta: ListingPageMeta | None,
+        state: dict[str, Any],
+    ) -> list[str]:
+        if next_page is not None and next_page != page_number + 1:
+            raise StructureDrift(
+                "分页必须向下一页前进",
+                code="LISTING_PROGRESS_ERROR",
+                details={"page": page_number, "next_page": next_page},
+            )
+        if page_hash in state["seen_pages"]:
+            raise StructureDrift(
+                "列表页内容重复，停止分页",
+                code="LISTING_DUPLICATE_ACROSS_PAGES",
+                details={"page": page_number},
+            )
+        page_keys = [canonical_url(ref.url) for ref in refs]
+        if len(set(page_keys)) != len(page_keys):
+            raise StructureDrift(
+                f"第 {page_number} 页内存在重复条目，不能计入完整覆盖",
+                code="LISTING_DUPLICATE_IN_PAGE",
+                details={
+                    "page": page_number,
+                    "item_count": len(page_keys),
+                    "unique_item_count": len(set(page_keys)),
+                },
+            )
+        overlap = [key for key in page_keys if key in state["seen_urls"]]
+        if overlap:
+            raise StructureDrift(
+                f"第 {page_number} 页与已采集页存在 {len(overlap)} 条重复条目，翻页结果不自洽",
+                code="LISTING_DUPLICATE_ACROSS_PAGES",
+                details={
+                    "page": page_number,
+                    "duplicate_count": len(overlap),
+                    "item_count": len(page_keys),
+                },
+            )
+        if meta is not None:
+            if state["baseline_inconsistent"]:
+                raise StructureDrift(
+                    "历史已保存列表页的总数或页容量不一致，无法确认完整覆盖",
+                    code="LISTING_TOTAL_DRIFT",
+                    details={"page": page_number},
+                )
+            if state["baseline_rows"] is not None and meta.rows != state["baseline_rows"]:
+                raise StructureDrift(
+                    f"翻页过程中页容量发生变化（由 {state['baseline_rows']} 变为 {meta.rows}），分页窗口已偏移",
+                    code="LISTING_TOTAL_DRIFT",
+                    details={
+                        "page": page_number,
+                        "baseline_rows": state["baseline_rows"],
+                        "observed_rows": meta.rows,
+                    },
+                )
+            if state["baseline_total"] is not None and meta.total != state["baseline_total"]:
+                raise StructureDrift(
+                    f"翻页过程中列表总数发生变化（由 {state['baseline_total']} 变为 {meta.total}），分页窗口已偏移",
+                    code="LISTING_TOTAL_DRIFT",
+                    details={
+                        "page": page_number,
+                        "baseline_total": state["baseline_total"],
+                        "observed_total": meta.total,
+                    },
+                )
+            if (
+                state["baseline_total_pages"] is not None
+                and meta.total_pages != state["baseline_total_pages"]
+            ):
+                raise StructureDrift(
+                    f"翻页过程中总页数发生变化（由 {state['baseline_total_pages']} 变为 {meta.total_pages}），分页窗口已偏移",
+                    code="LISTING_TOTAL_DRIFT",
+                    details={
+                        "page": page_number,
+                        "baseline_total_pages": state["baseline_total_pages"],
+                        "observed_total_pages": meta.total_pages,
+                    },
+                )
+            if (
+                next_page is not None
+                and page_number > 1
+                and meta.rows is not None
+                and meta.item_count < meta.rows
+            ):
+                raise StructureDrift(
+                    f"非末页（第 {page_number} 页）返回 {meta.item_count} 条，少于页容量 {meta.rows}，禁止推进检查点",
+                    code="LISTING_COUNT_INCONSISTENT",
+                    details={
+                        "page": page_number,
+                        "item_count": meta.item_count,
+                        "rows": meta.rows,
+                        "total": meta.total,
+                    },
+                )
+            if next_page is None:
+                if meta.total == 0:
+                    if page_number != 1 or state["saved_pages"] or state["seen_urls"] or page_keys:
+                        raise StructureDrift(
+                            "零总数响应与历史页或当前条目冲突",
+                            code="LISTING_COUNT_INCONSISTENT",
+                            details={"page": page_number, "total": 0},
+                        )
+                else:
+                    if meta.total_pages is not None and page_number != meta.total_pages:
+                        raise StructureDrift(
+                            f"末页页码({page_number})与总页数({meta.total_pages})不一致",
+                            code="LISTING_PAGE_MISMATCH",
+                            details={"page": page_number, "total_pages": meta.total_pages},
+                        )
+                    is_probe_offset = (
+                        self.detail_limit is not None
+                        and page_number > 1
+                        and not state["saved_pages"]
+                        and int(run["pages_count"]) == 0
+                    )
+                    if not is_probe_offset and meta.total is not None:
+                        cumulative_unique = len(state["seen_urls"]) + len(page_keys)
+                        if cumulative_unique != meta.total:
+                            raise StructureDrift(
+                                f"列表末页累计唯一条目数({cumulative_unique})与声明总数({meta.total})不一致，禁止宣告完整覆盖",
+                                code="LISTING_COVERAGE_SHORTFALL",
+                                details={
+                                    "page": page_number,
+                                    "cumulative_unique": cumulative_unique,
+                                    "expected_total": meta.total,
+                                },
+                            )
+        return page_keys
+
     def _run_source(
         self,
         task_id: str,
@@ -640,15 +1012,9 @@ class Collector:
         started: float,
         warnings: list[str],
     ) -> None:
-        seen_pages = {
-            row[0]
-            for row in self.repo.db.execute(
-                "SELECT evidence_id FROM listing_pages WHERE task_id=? AND source_id=?",
-                (task_id, source_id),
-            )
-        }
+        listing_state = self._load_listing_state(task_id, source_id, config)
         self._checkpoint(task_id, source_id, started)
-        if isinstance(adapter, ChinataxAdapter):
+        if isinstance(adapter, ChinataxAdapter) and request.mode != "targeted":
             adapter.ensure_session()
         self.repo.rebuild_attachment_work(task_id, source_id)
         self._recover_attachments(task_id, request, source_id, config, client, started, warnings)
@@ -662,6 +1028,11 @@ class Collector:
             self._request_stage = "discover"
             self._checkpoint(task_id, source_id, started)
             page_number = int(run["next_page"])
+            if hasattr(adapter, "last_response"):
+                adapter.last_response = None
+            if hasattr(adapter, "last_listing_meta"):
+                adapter.last_listing_meta = None
+            self._validate_page_checkpoint(run, page_number, listing_state)
             self._current_response_accounted = False
             refs, next_page, raw, media_type = adapter.discover(page_number)
             remaining_bytes = min(
@@ -674,16 +1045,17 @@ class Collector:
             if len(raw) > remaining_bytes:
                 raise BudgetReached("列表超过剩余字节预算")
             page_hash = digest(raw)
-            if next_page is not None and next_page != page_number + 1:
-                raise StructureDrift("分页必须向下一页前进")
-            if page_hash in seen_pages:
-                raise StructureDrift("列表页内容重复，停止分页")
-            seen_pages.add(page_hash)
             listing_url = adapter.list_url if isinstance(adapter, ChinataxAdapter) else config.entry
             assert listing_url is not None
             snapshot = getattr(adapter, "last_response", None)
             final_listing_url = snapshot[1] if snapshot else listing_url
             listing_url = getattr(adapter, "last_request_url", None) or listing_url
+            meta = self._listing_meta_for(
+                source_id, config, adapter, raw, final_listing_url, page_number
+            )
+            page_keys = self._validate_discovered_page(
+                run, page_number, refs, next_page, page_hash, meta, listing_state
+            )
             listing_evidence = self.evidence.save(raw, listing_url, final_listing_url, media_type)
             self.repo.save_evidence(listing_evidence)
             self._save_captures(task_id, source_id, adapter, listing_evidence.evidence_id)
@@ -700,10 +1072,34 @@ class Collector:
                     final_listing_url,
                 ),
             )
+            if meta is not None:
+                self.repo.db.execute(
+                    "INSERT INTO audit(task_id,event,details_json) VALUES(?,?,?)",
+                    (
+                        task_id,
+                        "listing_page",
+                        json.dumps(
+                            {**meta.to_audit_dict(), "evidence_id": listing_evidence.evidence_id},
+                            ensure_ascii=False,
+                        ),
+                    ),
+                )
             self.repo.save_page(task_id, source_id, refs, next_page)
             self.repo.db.commit()
-            self.repo.resolve_failures(task_id, source_id, "discover", listing_url)
-            self.repo.resolve_failures(task_id, source_id, "discover", config.entry)
+            listing_state["saved_pages"][page_number] = listing_evidence.evidence_id
+            listing_state["seen_pages"].add(page_hash)
+            listing_state["seen_urls"].update(page_keys)
+            if meta is not None:
+                if listing_state["baseline_total"] is None and meta.total is not None:
+                    listing_state["baseline_total"] = meta.total
+                if listing_state["baseline_rows"] is None and meta.rows is not None:
+                    listing_state["baseline_rows"] = meta.rows
+                if listing_state["baseline_total_pages"] is None and meta.total_pages is not None:
+                    listing_state["baseline_total_pages"] = meta.total_pages
+            for recovered_url in dict.fromkeys((listing_url, final_listing_url, config.entry)):
+                self.repo.resolve_failures(
+                    task_id, source_id, "discover", recovered_url, page=page_number
+                )
             run = self.repo.source_run(task_id, source_id)
         self._process_refs(task_id, request, source_id, config, client, page, started, warnings)
 
@@ -749,20 +1145,60 @@ class Collector:
             self._checkpoint(task_id, source_id, started)
             ref = DiscoveredRef.model_validate_json(row["ref_json"])
             if (
-                request.mode == "incremental"
-                and ref.listing_date is not None
-                and ref.listing_date < datetime.now(UTC).date() - timedelta(days=14)
-                and self.repo.has_document(source_id, canonical_url(ref.url))
-            ):
-                self.repo.set_ref_state(task_id, source_id, ref.url, "UNCHANGED_SKIP")
-                continue
-            if (
                 request.date_basis == "source_listing"
-                and ref.listing_date
+                and ref.listing_date is not None
                 and not request.date_from <= ref.listing_date <= request.date_to
             ):
                 self.repo.set_ref_state(task_id, source_id, ref.url, "OUT_OF_SCOPE")
                 continue
+            if (
+                request.mode == "incremental"
+                and ref.listing_date is not None
+                and ref.listing_date < datetime.now(UTC).date() - timedelta(days=14)
+            ):
+                c_url = canonical_url(ref.url)
+                cached_row = self.repo.latest_document_row(source_id, c_url)
+                if cached_row is not None:
+                    cached_record = DocumentRecord.model_validate_json(cached_row["record_json"])
+                    if (
+                        cached_record.listing_date == ref.listing_date
+                        and cached_record.listing_date_kind == ref.listing_date_kind
+                    ):
+                        target_date = (
+                            ref.listing_date
+                            if request.date_basis == "source_listing"
+                            else cached_record.issued_date
+                            if request.date_basis == "issued_date"
+                            else cached_record.published_date
+                        )
+                        if target_date is not None and not (
+                            request.date_from <= target_date <= request.date_to
+                        ):
+                            self.repo.set_ref_state(task_id, source_id, ref.url, "OUT_OF_SCOPE")
+                            continue
+                        date_status = "within_range" if target_date is not None else "unknown"
+                        with self.repo.db:
+                            self.repo.sync_attachments(task_id, cached_record)
+                            self.repo.bind_task_document(
+                                task_id,
+                                source_id,
+                                c_url,
+                                str(cached_row["id"]),
+                                binding_kind="reused_incremental",
+                                quality_state_at_bind=str(cached_row["quality_state"]),
+                                details={
+                                    "date_basis": request.date_basis,
+                                    "date_range_status": date_status,
+                                    "observed_listing_evidence": ref.discovered_from,
+                                },
+                                commit=False,
+                            )
+                            self.repo.db.execute(
+                                "UPDATE discovered SET state='UNCHANGED_SKIP', error=NULL "
+                                "WHERE task_id=? AND source_id=? AND url=?",
+                                (task_id, source_id, ref.url),
+                            )
+                        continue
             evidence = None
             try:
                 self._request_stage = "detail"
@@ -801,23 +1237,7 @@ class Collector:
                 record.source_publisher = config.publisher or config.name
                 record.categories = config.categories
                 if request.mode == "targeted":
-                    from ftr.policy import policy_identity
-
-                    target = next(
-                        t
-                        for t in request.official_urls
-                        if t.source_id == source_id and t.url == ref.url
-                    )
-                    if target.document_number:
-                        expected = policy_identity(target.document_number, "", "expected")
-                        observed = policy_identity(
-                            record.document_number, record.title, record.record_id
-                        )
-                        if (
-                            expected["identity_status"] != "candidate"
-                            or expected["policy_key"] != observed["policy_key"]
-                        ):
-                            record.limitations.append("定向文号与原文未匹配，需核对所选政策身份")
+                    self._check_targeted_number(request, source_id, ref.url, record)
                 if (
                     source_id in self.rules
                     and self.rules[source_id].version != Rules(source_id=source_id).version
@@ -856,7 +1276,37 @@ class Collector:
                 record.date_range_status = "within_range" if selected_date else "unknown"
                 if not record.title or not record.body_text:
                     record.limitations.append("标题或正文缺失")
-                self._save_record(task_id, record)
+                existing_latest = self.repo.latest_document_row(source_id, record.canonical_url)
+                if (
+                    existing_latest is not None
+                    and existing_latest["raw_sha256"] == record.evidence_id
+                ):
+                    existing_record = DocumentRecord.model_validate_json(
+                        existing_latest["record_json"]
+                    )
+                    if self.repo.loses_saved_attachments(existing_record, record):
+                        if self._attachment_stop is not None:
+                            raise self._attachment_stop
+                        self.repo.set_ref_state(
+                            task_id,
+                            source_id,
+                            ref.url,
+                            "FAILED",
+                            "同正文原件已有已保存附件，本次重采附件失败，已保留现有原件",
+                        )
+                        warnings.append(
+                            f"保留已保存附件原件，未覆盖 {safe_url(record.canonical_url)}"
+                        )
+                        continue
+                self._save_record(
+                    task_id,
+                    record,
+                    binding_details={
+                        "date_basis": request.date_basis,
+                        "date_range_status": record.date_range_status,
+                        "observed_listing_evidence": ref.discovered_from,
+                    },
+                )
                 self.repo.resolve_failures(task_id, source_id, "detail", ref.url)
                 self.repo.set_ref_state(task_id, source_id, ref.url, "SAVED")
                 self.repo.db.commit()
@@ -885,11 +1335,25 @@ class Collector:
                     ) from exc
                 raise BudgetReached("来源因条目失败停止，请先诊断", "SOURCE_FAILURE") from exc
 
-    def _save_record(self, task_id, record, *, base_record_id=None):
+    def _save_record(
+        self,
+        task_id,
+        record,
+        *,
+        base_record_id=None,
+        binding_kind=None,
+        binding_details=None,
+    ):
         record.quality_state = "quarantined" if record.limitations else "collected"
         self.processed_documents += 1
         self.incomplete_documents += bool(record.limitations)
-        record_id, created = self.repo.add_document(task_id, record, base_record_id=base_record_id)
+        record_id, created = self.repo.add_document(
+            task_id,
+            record,
+            base_record_id=base_record_id,
+            binding_kind=binding_kind,
+            binding_details=binding_details,
+        )
         stored = self.repo.get_document(record_id)
         # A crash between document and decision must not lose the review work item.
         exists = self.repo.db.execute(
@@ -918,6 +1382,24 @@ class Collector:
             )
         return record_id, created
 
+    def _check_targeted_number(
+        self, request: TaskRequest, source_id: str, url: str, record: DocumentRecord
+    ) -> None:
+        from ftr.policy import policy_identity
+
+        target = next(
+            (t for t in request.official_urls if t.source_id == source_id and t.url == url),
+            None,
+        )
+        if target is not None and target.document_number:
+            expected = policy_identity(target.document_number, "", "expected")
+            observed = policy_identity(record.document_number, record.title, record.record_id)
+            if (
+                expected["identity_status"] != "candidate"
+                or expected["policy_key"] != observed["policy_key"]
+            ):
+                record.limitations.append("定向文号与原文未匹配，需核对所选政策身份")
+
     def recover_record(self, record_id: str) -> dict:
         """Recover only registered missing content; never enumerate or expand the task."""
         original = self.repo.get_document(record_id)
@@ -942,12 +1424,13 @@ class Collector:
         )
         warnings: list[str] = []
         used_bytes = 0
+        direct_targeted = saved_request.mode == "targeted" and config.adapter == "chinatax"
         with ExitStack() as stack:
             client = (
                 BrowserSessionClient(
                     config.allowed_hosts, settings=self.settings.network, proxy=self.proxy
                 )
-                if config.adapter in ("chinatax", "public_browser")
+                if config.adapter in ("chinatax", "public_browser") and not direct_targeted
                 else BoundedClient(
                     config.allowed_hosts, settings=self.settings.network, proxy=self.proxy
                 )
@@ -963,7 +1446,7 @@ class Collector:
             client.before_request = lambda url: self._network_request(
                 task_id, source_id, started, url, client
             )
-            if config.adapter in ("chinatax", "public_browser"):
+            if config.adapter in ("chinatax", "public_browser") and not direct_targeted:
                 playwright = stack.enter_context(sync_playwright())
                 browser, _ = launch_browser(
                     playwright,
@@ -1009,17 +1492,58 @@ class Collector:
                 evidence = self.evidence.save(raw, ref.url, final_url, media_type)
                 self.repo.save_evidence(evidence)
                 self._save_captures(task_id, source_id, adapter, evidence.evidence_id)
+                parse_ref = (
+                    ref.model_copy(update={"listing_title": "", "document_number_hint": None})
+                    if saved_request.mode == "targeted"
+                    else ref
+                )
                 parsed = (
-                    adapter.parse_detail(ref, raw, evidence.evidence_id)
+                    adapter.parse_detail(parse_ref, raw, evidence.evidence_id)
                     if hasattr(adapter, "parse_detail")
-                    else parse_detail(ref, raw, evidence.evidence_id, self.rules[source_id])
+                    else parse_detail(parse_ref, raw, evidence.evidence_id, self.rules[source_id])
                 )
                 if not parsed.body_text.strip():
                     raise ValueError("正文仍无法可靠定位；需人工处理结构或内容限制")
+                if saved_request.mode == "targeted" and not parsed.title.strip():
+                    raise ValueError("定向正文标题仍无法可靠定位；不能使用定向提示代替原文")
                 # Preserve original attachment registry: this operation cannot add new URLs.
                 record.body_text, record.body_sha256 = parsed.body_text, parsed.body_sha256
                 record.evidence_id = evidence.evidence_id
-                record.limitations = [x for x in record.limitations if x != "正文区域未可靠定位"]
+                if saved_request.mode == "targeted":
+                    record.listing_title = ""
+                    record.title = parsed.title
+                    record.document_number = parsed.document_number
+                else:
+                    if parsed.title:
+                        record.title = parsed.title
+                    if parsed.document_number is not None:
+                        record.document_number = parsed.document_number
+                record.document_type = parsed.document_type
+                record.issuing_authorities = parsed.issuing_authorities
+                record.applicable_regions = parsed.applicable_regions
+                record.content_stage = parsed.content_stage
+                record.issued_date = parsed.issued_date
+                record.published_date = parsed.published_date
+                record.source_status_claim = parsed.source_status_claim
+                record.field_evidence = parsed.field_evidence
+                record.parser_version = parsed.parser_version
+                if (
+                    source_id in self.rules
+                    and self.rules[source_id].version != Rules(source_id=source_id).version
+                ):
+                    record.parser_version += ":" + self.rules[source_id].version
+                record.limitations = [
+                    x
+                    for x in record.limitations
+                    if x
+                    not in (
+                        "正文区域未可靠定位",
+                        "标题或正文缺失",
+                        "定向文号与原文未匹配，需核对所选政策身份",
+                    )
+                ]
+                if saved_request.mode == "targeted":
+                    self._check_targeted_number(saved_request, source_id, ref.url, record)
             record.limitations = [x for x in record.limitations if x != "部分附件未保存"]
             used_bytes += self._attachments(
                 record,
@@ -1058,6 +1582,9 @@ class Collector:
                 task_id,
                 record,
                 base_record_id=record_id if record.evidence_id == original.evidence_id else None,
+                binding_kind="attachment_recovered"
+                if record.evidence_id == original.evidence_id
+                else "content_recovered",
             )
             return {
                 "record_id": new_record_id,
@@ -1067,6 +1594,46 @@ class Collector:
                 "blocked": incomplete and not (budget or interrupted),
                 "warnings": warnings,
             }
+
+    def _reuse_same_raw_attachments(self, record: DocumentRecord) -> None:
+        """同正文原件若已有已保存且本地完整的附件原件，直接复用，避免覆盖或重复下载。"""
+        latest = self.repo.db.execute(
+            "SELECT * FROM documents WHERE source_id=? AND canonical_url=? AND raw_sha256=? "
+            "ORDER BY source_version DESC, extraction_version DESC LIMIT 1",
+            (record.source_id, record.canonical_url, record.evidence_id),
+        ).fetchone()
+        if latest is None:
+            return
+        latest_record = DocumentRecord.model_validate_json(latest["record_json"])
+        saved_by_url = {
+            att.url: att
+            for att in latest_record.attachments
+            if att.download_state == "saved" and att.evidence_id
+        }
+        if not saved_by_url:
+            return
+        reused_any = False
+        for idx, att in enumerate(record.attachments):
+            if att.download_state == "saved" and att.evidence_id:
+                continue
+            reusable = saved_by_url.get(att.url)
+            if reusable is None or not reusable.evidence_id:
+                continue
+            try:
+                evidence = self.repo.get_evidence(reusable.evidence_id)
+                self.evidence.read(evidence)
+            except (KeyError, OSError, RuntimeError, ValueError):
+                continue
+            record.attachments[idx] = reusable.model_copy(deep=True)
+            self.repo.resolve_failures(self._active_task, record.source_id, "attachment", att.url)
+            reused_any = True
+        pdf_warning = "PDF 解析产生警告，内容完整性待复核"
+        if (
+            reused_any
+            and pdf_warning in latest_record.limitations
+            and pdf_warning not in record.limitations
+        ):
+            record.limitations.append(pdf_warning)
 
     def _recover_attachments(self, task_id, request, source_id, config, client, started, warnings):
         for original in self.repo.pending_attachment_records(task_id, source_id):
@@ -1083,11 +1650,17 @@ class Collector:
                 "within_range" if getattr(record, key) is not None else "unknown"
             )
             before = self.repo._material_digest(record)
+            self._reuse_same_raw_attachments(record)
             remaining = self._remaining_bytes(task_id, source_id)
             self._request_stage = "attachment"
             self._attachments(record, config, client, warnings, remaining, started)
             if self.repo._material_digest(record) != before:
-                self._save_record(task_id, record, base_record_id=original.record_id)
+                self._save_record(
+                    task_id,
+                    record,
+                    base_record_id=original.record_id,
+                    binding_kind="attachment_recovered",
+                )
             self.repo.db.commit()
             if self._attachment_stop is not None:
                 raise self._attachment_stop

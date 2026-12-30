@@ -1,5 +1,7 @@
 # 文档索引与事实职责
 
+**0.1.4 入口**　[按问题核对证据与追踪采纳](guides/evidence-review.md) · [示例清单](guides/examples/cit-gaps.json) · [试点记录空表](guides/examples/review-pilot.csv) · [发布验证](verification/release-0.1.4.md)。
+
 根 [README](../README.md) 是所有读者的入口；本页说明不同文档的职责，避免从历史稿或派生材料误判当前能力。
 
 | 目录 | 内容与事实职责 |
@@ -30,3 +32,7 @@
 - [配置指南](guides/configuration.md)：整批页数、资料数、字节参数及其与每来源预算的关系；来源身份和业务 scope 不作为普通环境参数关闭或扩大。
 
 本轮的 SQLite 当前增量为 v7；旧阶段的验收数、来源边界和版本记录保留，用对应日期解释，不能作为本轮全部通过的证明。
+
+## 低 token 持续采集（2026-11-11）
+
+日常入口为根 RUNTIME.md；摘要接口与低 token 配置见 [操作指南](guides/low-token-acquisition.md)，测量及工程结果见 [升级验收](verification/low-token-acquisition.md)。

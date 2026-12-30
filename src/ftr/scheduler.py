@@ -28,6 +28,7 @@ from ftr.schedule_plan import (
     legacy_scope,
     merge_pending,
 )
+from ftr.summary import scheduler_event
 
 SourceId = str
 # Backward compatible constant, never expanded to the whole registry.
@@ -594,15 +595,21 @@ def run_scheduler(settings: RuntimeSettings) -> dict:
         heartbeat()
         reporter = threading.Thread(target=heartbeats, daemon=True)
         reporter.start()
+        last_event = None
         try:
             while not stop.is_set():
                 result = scheduler.tick()
-                if result["state"] != "IDLE":
+                event = scheduler_event(result)
+                signature = (event["state"], event.get("source_id"), event.get("paused_reason"))
+                if result["state"] != "IDLE" and (
+                    signature != last_event or result["state"] == "BATCH_FINISHED"
+                ):
                     print(
-                        json.dumps({"scheduler": result}, ensure_ascii=False),
+                        json.dumps({"scheduler": event}, ensure_ascii=False),
                         file=sys.stderr,
                         flush=True,
                     )
+                last_event = signature
                 stop.wait(1)
         finally:
             stop.set()

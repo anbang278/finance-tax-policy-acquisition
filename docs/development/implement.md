@@ -112,3 +112,13 @@ D-02 采用已确认的完整性优先回退：分页证据与检查点可追踪
 | 前端目录链路 | 1440/390px 隔离 Chromium 筛选、多选、日期预算预览、JSON 下载和本轮选源导入 | 验证无横向溢出、无采集命令提交、日常计划与测试数据库不变；真实网络单独核验 |
 
 测试入口为 `test_source_expansion.py`、`test_public_adapters.py`、`test_source_schedule.py`、`test_source_integration.py`；源站样本使用逐来源隔离制品。用户操作见[来源目录指南](../guides/source-catalog.md)，实际来源状态见[本轮验证目录](../verification/source-expansion/)。本轮定时仅交付扩源能力，不安装、启动或启用定时服务。
+
+## 低 token 持续采集实施（2026-11-11）
+
+增加 RUNTIME.md、CLI summary/full 视图、来源精确过滤及摘要分页、任务列表元信息查询、调度摘要和事件进度。Controller 使用绑定 runner 与摘要接口，纯采集汇报待复核数量，持续获取沿已有 scheduler 执行。新增离线视图/调度基准和隔离专项回归，具体结果见 docs/verification/low-token-acquisition.md。本轮保留任务前未提交文档内容，相关更新在原文基础上追加。
+
+## 0.1.4　实现与交接
+
+将已有的低 token 采集、固定范围预览和进度输出与本轮改动合并。历史任务沿用原 ID 与请求摘要。`repository.py` 统一执行 v8 迁移，包含版本绑定、附件摘录、研究采纳与处置表。`ftr --version` 可在离线环境辨别源码、构建件、提交与修改标记。
+
+Web 的报告文件切换、撤审统计、批审目标、章节检索及首次启用已联动。研究 CLI 支持缺口检查、历史检索、附件核对与采纳追踪。实际命令见[使用指南](../guides/evidence-review.md)，验收与未验证项见[版本记录](../verification/release-0.1.4.md)。

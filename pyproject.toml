@@ -1,6 +1,6 @@
 [project]
 name = "finance-tax-research"
-version = "0.1.3"
+version = "0.1.4"
 description = "财税公开资料采集与证据管理（本地演示）"
 requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
@@ -54,6 +54,7 @@ exclude = ["/research", "/.ftr-data", "/dist", "/build", "**/__pycache__", "*.py
 "contracts/official-material.yaml" = "ftr/data/official-material.yaml"
 "DESIGN_CONSTITUTION.md" = "ftr/data/DESIGN_CONSTITUTION.md"
 "ARCHITECTURE.md" = "ftr/data/ARCHITECTURE.md"
+"RUNTIME.md" = "ftr/data/RUNTIME.md"
 "ftr.example.yaml" = "ftr/data/ftr.example.yaml"
 
 [tool.pytest.ini_options]

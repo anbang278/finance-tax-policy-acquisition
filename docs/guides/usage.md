@@ -1,7 +1,7 @@
 ---
 type: project_document
 status: active
-updated_at: 2026-10-02
+updated_at: 2026-12-30
 depends_on: [../../src/ftr/cli.py, ../../src/ftr/models.py]
 terms: [TaskRequest, SemanticDecision, ResearchDraft, JSON CLI]
 confidence: implementation_verified_locally
@@ -10,6 +10,10 @@ confidence: implementation_verified_locally
 # 使用流程与接口
 
 以下命令使用安装后的 `ftr`；首次 setup 后，源码目录优先使用 `sh scripts/run.sh`（macOS）或 `& .\scripts\run.ps1`（Windows）替代 ftr，它固定解释器与配置且不重新同步依赖。全局配置参数置于子命令之前，或通过绝对 `FTR_CONFIG` 路径统一指定。所有 ID 为实际响应值，示例中的占位符不可直接作为真实任务提交。
+
+## 只查询已有资料
+
+用 `ftr --version` 离线核对版本和提交。`ftr search --query 关键词 --history` 显示历史线索及最新材料的限制。`ftr research gaps --file docs/guides/examples/cit-gaps.json` 在本地对照文号、条款、附件和企业事实，`ftr research watch --only-needs-review` 列出已采纳且有变化的意见。详见[问题核查指南](evidence-review.md)。
 
 ## 从采集到研究
 
@@ -186,3 +190,7 @@ ftr task missing --task ID
 ## 查看项目代码更新
 
 用既有 runner 执行 `update check`，需要重新检查时加 `--force`。采集与工作台启动自动检查，提示后继续；终端 stderr 和页面顶部均可查看。代码版本状态和政策获取/复核状态是独立信息；说明见[更新检测](update-check.md)。
+
+## 低 token 采集入口（2026-11-11）
+
+日常采集通过 RUNTIME.md 与 controller 绑定运行入口。命令默认 full；Agent 显式使用 --view summary，持续获取交已有 scheduler。摘要与进度参数见 [低 token 采集指南](low-token-acquisition.md)。

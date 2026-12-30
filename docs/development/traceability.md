@@ -150,3 +150,30 @@ A05 按本轮确认改为“错误内容或错误分类不得通过”；合法�
 | SX-08 质量与发布门禁保持 | 语义复核、政策身份、knowledge/Wiki 既有服务 | 新来源采集成功不自动启用知识或发布；专业有效性/企业适用性独立核验 |
 
 本表用于定位实现与证据，不把“已实现”当作“逐站已验证”。操作和范围口径见[来源目录指南](../guides/source-catalog.md)，当前真实状态见[逐来源验证目录](../verification/source-expansion/)。
+
+## 低 token 持续采集追踪（2026-11-11）
+
+| 目标 | 实施 | 验证 |
+|---|---|---|
+| 轻量运行与采集调度 | AGENTS/RUNTIME/controller/setup | 基准必读字符量、受控多窗口续跑 |
+| 兼容摘要与只读查询 | CLI、summary.py | test_collection_summary，旧库/写锁/分页/状态一致性 |
+| 事件进度与调度日志 | config/runtime/scheduler | 默认周期回归、故障去重、停止心跳、固定字段事件 |
+| 效果与独立分发 | benchmark_collection_views、verify_wheel | 历史69任务只读测量、构建与源码外验证 |
+
+## 0.1.4　复盘问题与回归入口
+
+| 编号 | 关键验收行为 | 主要文件与新增测试（相对 `src/ftr` 与 `tests`） |
+|---|---|---|
+| 01、02 | 最新文件独占预览与下载，批审显示实际候选，撤审后可用数量归零 | `web/static/wiki.js`、`knowledge/web.py`、`test_wiki_integrity.py` |
+| 03 | 数量冲突与翻页重复不能报告完整，真空列表仍可完成 | `rules.py`、`runtime.py`、`test_listing_integrity.py` |
+| 04 | 未来材料、草案、错配与冲突引文不得支撑当时确定判断 | `research.py`、`research_checks.py`、`test_research_integrity.py` |
+| 05 | 跨站、条款、章节、报告与既有判断同查，范围不足待核 | `policy.py`、`knowledge/relations.py`、`test_relation_impacts.py`、`test_research_lifecycle.py` |
+| 06–09 | 固定原版本，分离采集观察与实质变化，日期先于缓存 | `repository.py`、`material_diff.py`、`diagnostics.py`、`test_version_binding.py` |
+| 10 | 计划预览与锁内选源一致，后台可停止并重启 | `cli.py`、`worker.py`、`test_schedule_preview_scope.py`、`test_worker_restart.py` |
+| 11 | 历史线索可查，检索原因与命中章节可见 | `research_gaps.py`、`knowledge/service.py`、`test_research_gaps.py`、`test_workflow_closure.py` |
+| 12 | 首次启用有独立处置，空预审覆盖为零 | `knowledge/commands.py`、`test_workflow_closure.py` |
+| 专题 | 官方详情定向核对、人工摘录与登记追踪、试点统计 | `test_targeted_evidence.py`、`test_attachment_notes.py`、`test_research_register.py`、`test_pilot_metrics.py` |
+
+跨模块回归还包括 `test_acquisition_integration.py`（分页、续跑、附件及迁移）、`test_adoption_integration.py`（原件损坏、补证、处置与版本关系）和 `test_wiki_integration.py`（批审选择、撤审和导出）。
+
+上述编号用于定位固定反例。实际执行结果及适用范围见[版本验证](../verification/release-0.1.4.md)。

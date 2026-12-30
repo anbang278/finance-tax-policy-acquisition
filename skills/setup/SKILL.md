@@ -7,7 +7,7 @@ description: 财税采集或工作台首次使用前检测并自动补装用户�
 
 从本 Skill 的实际目录向上定位含 `pyproject.toml`、`uv.lock` 和 `scripts/setup.*` 的插件根目录，不使用作者机器路径，不把宿主工作目录当插件根目录。wheel 仅提供 CLI，宿主接入须完整插件目录。
 
-按用户意图选择能力：仅财政部 mof；税务 chinatax；仅查已采集资料 workbench；原两个来源并查询 all。新增来源先读取 `ftr sources` 目录，setup参数可用单个登记ID或逗号分隔的多个ID；all不会自动扩为全部新增来源。先检查命令存在与 Python 版本，再调用下面入口处理缺失依赖；已有环境可以复用，但仍应核对配置和所需能力。
+按用户意图选择能力：仅财政部 mof；税务 chinatax；仅查已采集资料 workbench；原两个来源并查询 all。新增来源先读取 `ftr sources --view summary` 目录，setup参数可用单个登记ID或逗号分隔的多个ID；all不会自动扩为全部新增来源。先检查命令存在与 Python 版本，再调用下面入口处理缺失依赖；已有环境可以复用，但仍应核对配置和所需能力。
 
 - macOS：`sh "插件根/scripts/setup.sh" mof|chinatax|workbench|all`（实际只选一个参数；也接受如 `mof,tax_shanghai_policy`）。
 - Windows：在 PowerShell 调用 `& "插件根\scripts\setup.ps1" -Capability mof|chinatax|workbench|all`。若策略阻止脚本，解释限制并由用户按组织规则处理，不擅自永久修改执行策略。

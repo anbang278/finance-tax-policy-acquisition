@@ -7,6 +7,8 @@ from pathlib import Path
 
 import portalocker
 
+from ftr.rules import LISTING_INTEGRITY_CODES
+
 REASONS = {
     "筛选日期缺失，范围待确认": ("missing_filter_date", "所选日期口径缺失，范围待确认"),
     "标题或正文缺失": ("missing_content", "标题或正文缺失"),
@@ -131,10 +133,16 @@ def failure_explanation(category, details):
             "由使用者检查网络或等待官网恢复，再说“继续”；Agent 从原检查点补齐。",
         )
     elif category == "STRUCTURE_DRIFT":
-        label, action = (
-            "页面结构变化",
-            "Agent 根据已保存原件执行受限 Repair；验证通过后再恢复，候选耗尽时交开发者处理。",
-        )
+        if details.get("integrity_code") in LISTING_INTEGRITY_CODES:
+            label, action = (
+                "列表分页或数量完整性异常",
+                "核对已保存列表原件证据与分页检查点，确认官网总数、页码或翻页结果是否异常；条件恢复后说“继续”从原检查点重试，不将未通过完整性校验的结果视为覆盖完成。",
+            )
+        else:
+            label, action = (
+                "页面结构变化",
+                "Agent 根据已保存原件执行受限 Repair；验证通过后再恢复，候选耗尽时交开发者处理。",
+            )
     elif category == "BROWSER_ERROR":
         label, action = (
             "浏览器或显示环境不可用",
@@ -148,6 +156,8 @@ def failure_explanation(category, details):
     certainty = (
         "insufficient_evidence"
         if not details.get("message") or category == "UNKNOWN"
+        else "confirmed"
+        if details.get("integrity_code") in LISTING_INTEGRITY_CODES
         else "suspected"
         if "可能" in message
         else "confirmed"
@@ -169,7 +179,7 @@ def task_report(db, task_id):
     from collections import Counter
 
     from ftr.adapters.common import canonical_url
-    from ftr.repository import associated_document
+    from ftr.repository import associated_document_binding
 
     task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if task is None:
@@ -181,10 +191,41 @@ def task_report(db, task_id):
         "issued_date": "issued_date",
         "published_date": "published_date",
     }[basis]
+    failures = []
+    for row in db.execute(
+        "SELECT * FROM failures WHERE task_id=? ORDER BY created_at,id", (task_id,)
+    ):
+        details = json.loads(row["details_json"])
+        failures.append(
+            {
+                "failure_id": row["id"],
+                "source_id": row["source_id"],
+                "category": row["category"],
+                "stage": details.get("stage"),
+                "url": details.get("url"),
+                "details": details,
+                **failure_explanation(row["category"], details),
+            }
+        )
+    integrity_failed_sources = {
+        failure["source_id"]
+        for failure in failures
+        if not failure["resolved"]
+        and failure["stage"] == "discover"
+        and failure["details"].get("integrity_code") in LISTING_INTEGRITY_CODES
+    }
+    date_from = request.get("date_from")
+    date_to = request.get("date_to")
     sources, missing, content_limits = [], [], []
+    document_versions, unknown_versions, date_unknown_items = [], [], []
     for run in db.execute("SELECT * FROM source_runs WHERE task_id=?", (task_id,)):
         records = {}
         queue = Counter()
+        binding_counts = Counter()
+        review_at_task = Counter()
+        review_current = Counter()
+        unknown_version_count = 0
+        seen_unknown_urls: set[str] = set()
         for row in db.execute(
             "SELECT * FROM discovered WHERE task_id=? AND source_id=?", (task_id, run["source_id"])
         ):
@@ -204,17 +245,95 @@ def task_report(db, task_id):
                 )
             if row["state"] not in ("SAVED", "UNCHANGED_SKIP"):
                 continue
-            record = associated_document(db, task_id, run["source_id"], canonical_url(row["url"]))
-            if record:
-                data = json.loads(record["record_json"])
-                data["quality_state"] = record["quality_state"]
-                records[record["id"]] = data
+            c_url = canonical_url(row["url"])
+            binding = associated_document_binding(db, task_id, run["source_id"], c_url)
+            doc_row = binding["record"]
+            if doc_row is None:
+                if c_url not in seen_unknown_urls:
+                    seen_unknown_urls.add(c_url)
+                    unknown_version_count += 1
+                    binding_counts["unknown"] += 1
+                    review_at_task["unknown"] += 1
+                    review_current["unknown"] += 1
+                    unknown_versions.append(
+                        {
+                            "source_id": run["source_id"],
+                            "kind": "version_unknown",
+                            "title": ref.get("listing_title"),
+                            "url": safe_url(row["url"]),
+                            "state": row["state"],
+                            "reason": "旧任务缺少确证的资料版本绑定记录，证据不足，未自动采用全库最新版本",
+                            "next_step": "核查历史证据或发起新任务复核，不以全库最新替代历史记录。",
+                        }
+                    )
+                continue
+            record_id = str(doc_row["id"])
+            if record_id not in records:
+                data = json.loads(doc_row["record_json"])
+                data["quality_state"] = doc_row["quality_state"]
+                records[record_id] = (data, doc_row, binding, row)
         attachment_counts = Counter()
-        review = Counter()
+        within_range = 0
         unknown = 0
-        for record_id, record in records.items():
-            review[record["quality_state"]] += 1
-            unknown += not record.get(date_key)
+        follow_up_count = 0
+        for record_id, (record, doc_row, binding, row) in records.items():
+            binding_counts[binding["status"]] += 1
+            original_doc = binding["original_record"] or doc_row
+            at_task_state = binding["original_quality_state_at_bind"] or "unknown"
+            current_state = binding["current_quality_state"] or record["quality_state"]
+            review_at_task[at_task_state] += 1
+            review_current[current_state] += 1
+            follow_ups = list(binding.get("follow_up_versions") or [])
+            follow_up_count += len(follow_ups)
+            selected_date = record.get(date_key)
+            if not selected_date:
+                task_date_status = "unknown"
+                unknown += 1
+                date_unknown_items.append(
+                    {
+                        "source_id": run["source_id"],
+                        "kind": "date_unknown",
+                        "record_id": record_id,
+                        "title": record.get("title"),
+                        "url": safe_url(record.get("canonical_url") or row["url"]),
+                        "date_basis": basis,
+                        "state": row["state"],
+                        "reason": "所选日期口径缺失，无法确认是否属于指定日期区间",
+                    }
+                )
+            elif date_from and date_to and date_from <= selected_date <= date_to:
+                task_date_status = "within_range"
+                within_range += 1
+            else:
+                task_date_status = "out_of_range"
+            details = binding.get("details") or {}
+            document_versions.append(
+                {
+                    "source_id": run["source_id"],
+                    "record_id": record_id,
+                    "canonical_url": safe_url(record.get("canonical_url") or row["url"]),
+                    "title": record.get("title"),
+                    "source_version": int(doc_row["source_version"]),
+                    "extraction_version": int(doc_row["extraction_version"]),
+                    "binding_status": binding["status"],
+                    "binding_kind": binding["binding_kind"],
+                    "evidence_source": binding["evidence_source"],
+                    "quality_state_at_bind": binding["quality_state_at_bind"],
+                    "current_quality_state": current_state,
+                    "bound_at": binding["bound_at"],
+                    "original_record_id": binding["original_record_id"],
+                    "original_source_version": int(original_doc["source_version"]),
+                    "original_extraction_version": int(original_doc["extraction_version"]),
+                    "original_binding_kind": binding["original_binding_kind"],
+                    "original_quality_state_at_bind": binding["original_quality_state_at_bind"],
+                    "original_current_quality_state": binding["original_current_quality_state"],
+                    "original_bound_at": binding["original_bound_at"],
+                    "follow_up_versions": follow_ups,
+                    "date_range_status": task_date_status,
+                    "changed_fields": details.get("changed_fields", []),
+                    "changed_observation_fields": details.get("changed_observation_fields", []),
+                }
+            )
             for att in record.get("attachments", []):
                 saved = att.get("download_state") == "saved" and bool(att.get("evidence_id"))
                 attachment_counts["saved" if saved else "missing"] += 1
@@ -268,36 +387,29 @@ def task_report(db, task_id):
                 if request.get("mode") == "targeted"
                 else "已到登记栏目末页"
                 if done
+                else "列表分页或数量完整性校验未通过，原始证据与检查点已保留，未读匹配数量未知"
+                if run["source_id"] in integrity_failed_sources
                 else "官方日期筛选与无日期条目的完整覆盖尚未获得证明，按栏目逐页核查",
                 "next_page": run["next_page"] if not done else None,
                 "unseen_matches": None if not done else 0,
                 "documents_saved": len(records),
+                "documents_within_range": within_range,
                 "attachments": dict(attachment_counts),
                 "date_unknown_documents": unknown,
-                "review": dict(review),
+                "unknown_version_documents": unknown_version_count,
+                "follow_up_version_count": follow_up_count,
+                "version_bindings": dict(binding_counts),
+                "review": dict(review_current),
+                "review_at_task": dict(review_at_task),
+                "review_current": dict(review_current),
                 "queue": dict(queue),
-            }
-        )
-    failures = []
-    for row in db.execute(
-        "SELECT * FROM failures WHERE task_id=? ORDER BY created_at,id", (task_id,)
-    ):
-        details = json.loads(row["details_json"])
-        failures.append(
-            {
-                "failure_id": row["id"],
-                "source_id": row["source_id"],
-                "category": row["category"],
-                "stage": details.get("stage"),
-                "url": details.get("url"),
-                "details": details,
-                **failure_explanation(row["category"], details),
             }
         )
     active = [f for f in failures if not f["resolved"]]
     coverage_complete = all(s["discovery_done"] for s in sources)
     acquisition_failures = [f for f in active if f["stage"] != "attachment_extraction"]
     downloads_complete = not missing and not acquisition_failures
+    has_unknown_versions = bool(unknown_versions)
     last = db.execute(
         "SELECT details_json FROM audit WHERE task_id=? AND event='batch_stopped' ORDER BY id DESC LIMIT 1",
         (task_id,),
@@ -313,6 +425,8 @@ def task_report(db, task_id):
         if not coverage_complete or missing
         else "采集工作已结束，但有内容阅读限制；下载原件查看，需解析修复时交开发者处理，再按门禁复核。"
         if content_limits
+        else "采集工作已结束，但部分历史条目缺少确证版本绑定（已标未知）；核查历史证据或发起新任务复核。"
+        if has_unknown_versions
         else "采集工作已结束；查看资料和原件，按需进行语义复核。"
     )
     return {
@@ -320,6 +434,9 @@ def task_report(db, task_id):
         "state": task["state"],
         "request": request,
         "sources": sources,
+        "document_versions": document_versions,
+        "unknown_versions": unknown_versions,
+        "date_unknown_items": date_unknown_items,
         "missing_items": missing,
         "unseen_matches": None if not coverage_complete else 0,
         "failures": failures,
@@ -327,16 +444,26 @@ def task_report(db, task_id):
         "content_limits": content_limits,
         "completion": {
             "coverage": "COMPLETE" if coverage_complete else "INCOMPLETE",
-            "downloads": "COMPLETE" if downloads_complete else "INCOMPLETE",
+            "downloads": "INCOMPLETE"
+            if not downloads_complete
+            else "UNKNOWN"
+            if has_unknown_versions
+            else "COMPLETE",
             "readability": "LIMITED"
             if content_limits
+            else "UNKNOWN"
+            if has_unknown_versions
             else "READABLE"
             if any(s["documents_saved"] for s in sources)
             else "NO_CONTENT",
             "review": "NO_CONTENT"
-            if not any(s["documents_saved"] for s in sources)
+            if not any(s["documents_saved"] or s["unknown_version_documents"] for s in sources)
             else "PENDING_OR_LIMITED"
-            if any(s["review"].get(k, 0) for s in sources for k in ("collected", "quarantined"))
+            if any(
+                s["review_current"].get(k, 0) for s in sources for k in ("collected", "quarantined")
+            )
+            else "UNKNOWN"
+            if has_unknown_versions
             else "DECIDED",
         },
         "stop_reasons": stops,
